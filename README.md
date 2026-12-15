@@ -23,6 +23,7 @@ Granularity is per-neuron/element sparse overlays. Engine wraps existing runtime
 - [x] Milestone 3.4 — no-reload switching: `switch_modes()` resets from cached base + clears activation cache (covered by test)
 - [x] Milestone 1.4 — GGUF loader: candle-backed dequantize-on-read (F32/F16/BF16, Q4/Q5/Q8 blocks, all K-quants); `stats`/`generate`/`bake-mode` verified at parity with safetensors (`data/tiny.gguf`)
 - [x] Live candle tracing: engine forward runs on candle CPU `matmul`; `trace_hidden()` is deterministic + prompt-sensitive (tested); `inspect` dumps the live trace
+- [x] Real-model candle hooks: `weightsmithy-trace` — real 2-layer decoder transformer (rmsnorm + masked MHA + MLP + residuals, LM head) with per-layer `resid_pre/attn_out/resid_mid/mlp_out/resid_post` hooks; last-token LAT readout; zero-ablation causality proof; `trace` + `trace-captures` CLI close the loop to `extract-direction`
 
 ## Layout
 
@@ -32,7 +33,8 @@ Granularity is per-neuron/element sparse overlays. Engine wraps existing runtime
 - `crates/weightsmithy-analyze` — `stats_report`, `diff_snapshots`, `PromptSet`/`DiffReport`, `repe::{ContrastCapture, Direction, extract_direction}`
 - `crates/weightsmithy-modes` — JSON save/load, base-id verify, `verify` fluency budgets + `VerifyReport`
 - `crates/weightsmithy-engine` — `InferenceEngine` trait + `TinyWrappedEngine` (candle-traced forward, load-time patch, live activations, `switch_modes`, `trace_hidden`)
-- `crates/weightsmithy-cli` — `stats`, `diff-weights`, `apply`, `apply-stack`, `extract-direction`, `bake-mode`, `verify`, `generate`, `inspect` (+ `examples/gen_tiny.rs`, loader `examples/gen_tiny_gguf.rs` fixture generators)
+- `crates/weightsmithy-trace` — real candle transformer (byte tokenizer, deterministic splitmix init) + per-layer hooks + `build_capture`/`build_all_layers` sweep into `ContrastCapture`
+- `crates/weightsmithy-cli` — `stats`, `diff-weights`, `apply`, `apply-stack`, `extract-direction`, `bake-mode`, `verify`, `generate`, `inspect`, `trace`, `trace-captures` (+ `examples/gen_tiny.rs`, loader `examples/gen_tiny_gguf.rs` fixture generators)
 
 ## Reproduce the tiny-model proofs
 
@@ -69,6 +71,17 @@ cargo run -p weightsmithy-cli --example gen_tiny
 ./target/debug/weightsmithy generate data/tiny.safetensors --prompt "Explain photosynthesis tersely." --modes data/flip-demo.json --max-tokens 4
 # live introspection
 ./target/debug/weightsmithy inspect data/tiny.safetensors --prompt "Explain photosynthesis tersely." --modes data/flip-demo.json
+```
+
+## Reproduce the live tracing loop (real-model candle hooks)
+
+```sh
+# dump per-layer hooks for one prompt (resid_pre/attn_out/resid_mid/mlp_out/resid_post + logits)
+./target/debug/weightsmithy trace --prompt "hello leaves"
+# build live captures from T+/T- pairs, per layer (sweep triage input)
+./target/debug/weightsmithy trace-captures --concept terse --plus "terse leaves","terse rivers" --minus "verbose leaves","verbose rivers" --layer all --seed 42 data/live-caps.json
+# layer 1 separates (cosine ~0.50), layer 0 does not (~0.01) — bake from the winner
+./target/debug/weightsmithy extract-direction data/live-caps.layer1.json --method top-pc data/live-dir.json
 ```
 
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)

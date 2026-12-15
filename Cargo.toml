@@ -6,6 +6,7 @@ members = [
   "crates/weightsmithy-analyze",
   "crates/weightsmithy-modes",
   "crates/weightsmithy-engine",
+  "crates/weightsmithy-trace",
   "crates/weightsmithy-cli",
 ]
 resolver = "2"

@@ -94,6 +94,32 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         modes: Vec<PathBuf>,
     },
+    /// Trace a real candle transformer: dump per-layer hooks for one prompt.
+    Trace {
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 2)]
+        layers: usize,
+        #[arg(long, default_value_t = 16)]
+        dim: usize,
+    },
+    /// Build RepE contrast captures from live candle traces (plus/minus pairs).
+    TraceCaptures {
+        #[arg(long)]
+        concept: String,
+        #[arg(long, value_delimiter = ',')]
+        plus: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        minus: Vec<String>,
+        #[arg(long, default_value = "resid_post")]
+        stream: String,
+        /// Layer index, or "all" for a per-layer sweep.
+        #[arg(long, default_value = "all")]
+        layer: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        out: PathBuf,
+    },
 }
 
 fn open_any(path: &PathBuf) -> Result<Box<dyn BaseWeights>> {
@@ -120,6 +146,21 @@ fn load_base_map(w: &dyn BaseWeights) -> Result<HashMap<String, (Vec<usize>, Vec
         mem.insert(t.name, (shape, data));
     }
     Ok(mem)
+}
+
+/// Insert `.suffix` before the file extension: `caps.json` -> `caps.layer1.json`.
+fn suffixed(path: &PathBuf, suffix: &str) -> PathBuf {
+    match path.file_stem().and_then(|s| s.to_str()) {
+        Some(stem) => {
+            let mut name = format!("{stem}.{suffix}");
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                name.push('.');
+                name.push_str(ext);
+            }
+            path.with_file_name(name)
+        }
+        None => path.clone(),
+    }
 }
 
 fn main() -> Result<()> {
@@ -275,6 +316,38 @@ fn main() -> Result<()> {
             println!("modes: {:?}", out.modes_applied);
             for (k, v) in &out.activations {
                 println!("  {k}: {v:?}");
+            }
+            Ok(())
+        }
+        Cmd::Trace { prompt, layers, dim } => {
+            use weightsmithy_trace::{TinyTransformer, TraceConfig};
+            anyhow::ensure!(dim % 4 == 0, "dim must split across 4 heads");
+            let m = TinyTransformer::new(TraceConfig { layers, dim, ..Default::default() })?;
+            let tr = m.forward(&prompt, None, None)?;
+            println!("{}", serde_json::to_string_pretty(&tr)?);
+            println!("top next byte: {}", m.top_byte(&prompt)?);
+            Ok(())
+        }
+        Cmd::TraceCaptures { concept, plus, minus, stream, layer, seed, out } => {
+            use weightsmithy_trace::{TinyTransformer, TraceConfig, build_all_layers, build_capture};
+            anyhow::ensure!(plus.len() == minus.len() && !plus.is_empty(), "need N>0 matched plus/minus pairs");
+            let pairs: Vec<(String, String)> =
+                plus.into_iter().zip(minus.into_iter()).collect();
+            let m = TinyTransformer::new(TraceConfig { seed, ..Default::default() })?;
+            if layer == "all" {
+                let caps = build_all_layers(&concept, &stream, seed, &m, &pairs)?;
+                let mut keys: Vec<_> = caps.keys().collect();
+                keys.sort();
+                for l in keys {
+                    let p = suffixed(&out, &format!("layer{l}"));
+                    std::fs::write(&p, serde_json::to_string_pretty(&caps[l])?)?;
+                    println!("wrote {}", p.display());
+                }
+            } else {
+                let l: usize = layer.parse().context("layer must be an index or 'all'")?;
+                let cap = build_capture(&concept, l, &stream, seed, &m, &pairs)?;
+                std::fs::write(&out, serde_json::to_string_pretty(&cap)?)?;
+                println!("wrote {}", out.display());
             }
             Ok(())
         }

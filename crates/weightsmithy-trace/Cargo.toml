@@ -1,0 +1,13 @@
+[package]
+name = "weightsmithy-trace"
+version = "0.1.0"
+edition = "2021"
+description = "WeightSmithy live tracing: real multi-layer decoder transformer in candle with per-layer hooks."
+
+[dependencies]
+weightsmithy-analyze = { path = "../weightsmithy-analyze" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+candle-core = "0.11"
+candle-nn = "0.11"

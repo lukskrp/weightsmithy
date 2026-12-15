@@ -14,6 +14,7 @@ weightsmithy-loader-gguf = { path = "../weightsmithy-loader-gguf" }
 weightsmithy-analyze = { path = "../weightsmithy-analyze" }
 weightsmithy-modes = { path = "../weightsmithy-modes" }
 weightsmithy-engine = { path = "../weightsmithy-engine" }
+weightsmithy-trace = { path = "../weightsmithy-trace" }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 safetensors = "0.4"

@@ -24,6 +24,7 @@ Granularity is per-neuron/element sparse overlays. Engine wraps existing runtime
 - [x] Milestone 1.4 — GGUF loader: candle-backed dequantize-on-read (F32/F16/BF16, Q4/Q5/Q8 blocks, all K-quants); `stats`/`generate`/`bake-mode` verified at parity with safetensors (`data/tiny.gguf`)
 - [x] Live candle tracing: engine forward runs on candle CPU `matmul`; `trace_hidden()` is deterministic + prompt-sensitive (tested); `inspect` dumps the live trace
 - [x] Real-model candle hooks: `weightsmithy-trace` — real 2-layer decoder transformer (rmsnorm + masked MHA + MLP + residuals, LM head) with per-layer `resid_pre/attn_out/resid_mid/mlp_out/resid_post` hooks; last-token LAT readout; zero-ablation causality proof; `trace` + `trace-captures` CLI close the loop to `extract-direction`
+- [x] Phase A — RoPE + KV-cache: interleaved `rope_i` tables (hand-verified rotation test), per-layer `KvCache` stepwise decoding, greedy + temperature sampling with seed, `generate-trace` CLI; cache-equivalence test (stepwise ≡ masked full forward); sweep still triages (layer1 cosine 0.60 vs layer0 0.09)
 
 ## Layout
 
@@ -78,9 +79,12 @@ cargo run -p weightsmithy-cli --example gen_tiny
 ```sh
 # dump per-layer hooks for one prompt (resid_pre/attn_out/resid_mid/mlp_out/resid_post + logits)
 ./target/debug/weightsmithy trace --prompt "hello leaves"
+# proper generation: RoPE + KV-cache, greedy (deterministic) or temperature
+./target/debug/weightsmithy generate-trace --prompt "hello leaves" --max-tokens 12
+./target/debug/weightsmithy generate-trace --prompt "hello leaves" --max-tokens 12 --temperature 0.7 --seed 7
 # build live captures from T+/T- pairs, per layer (sweep triage input)
 ./target/debug/weightsmithy trace-captures --concept terse --plus "terse leaves","terse rivers" --minus "verbose leaves","verbose rivers" --layer all --seed 42 data/live-caps.json
-# layer 1 separates (cosine ~0.50), layer 0 does not (~0.01) — bake from the winner
+# layer 1 separates (cosine ~0.60), layer 0 does not (~0.09) — bake from the winner
 ./target/debug/weightsmithy extract-direction data/live-caps.layer1.json --method top-pc data/live-dir.json
 ```
 

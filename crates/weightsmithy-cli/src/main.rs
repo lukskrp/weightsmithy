@@ -120,6 +120,17 @@ enum Cmd {
         seed: u64,
         out: PathBuf,
     },
+    /// Autoregressive generation with RoPE + KV-cache (Phase A).
+    GenerateTrace {
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 16)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 fn open_any(path: &PathBuf) -> Result<Box<dyn BaseWeights>> {
@@ -349,6 +360,13 @@ fn main() -> Result<()> {
                 std::fs::write(&out, serde_json::to_string_pretty(&cap)?)?;
                 println!("wrote {}", out.display());
             }
+            Ok(())
+        }
+        Cmd::GenerateTrace { prompt, max_tokens, temperature, seed } => {
+            use weightsmithy_trace::{TinyTransformer, TraceConfig};
+            let m = TinyTransformer::new(TraceConfig { seed, ..Default::default() })?;
+            let out = m.generate(&prompt, max_tokens, temperature, seed, None)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
     }

@@ -46,17 +46,22 @@ fn strip_prefix(s: &str) -> &str {
 /// models get stricter budgets per tensor in a later milestone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerifyBudgets {
-    /// Max fraction of a tensor's elements a mode may touch.
+    /// Max fraction of a tensor's elements a sparse mode may touch.
+    /// Dense kinds (direction, LoRA) are exempt — judged by bytes + drift.
     pub max_touched_fraction: f32,
     /// Max absolute single-element delta.
     pub max_abs_delta: f32,
     /// Max relative L2 norm drift per tensor (|W'-W| / |W|).
     pub max_norm_drift: f32,
+    /// Max mode file size in bytes. `None` disables (in-memory checks).
+    /// This is the colleague-test budget: no mode may approach model size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for VerifyBudgets {
     fn default() -> Self {
-        Self { max_touched_fraction: 0.5, max_abs_delta: 5.0, max_norm_drift: 0.5 }
+        Self { max_touched_fraction: 0.5, max_abs_delta: 5.0, max_norm_drift: 0.5, max_bytes: None }
     }
 }
 
@@ -66,6 +71,52 @@ pub struct VerifyReport {
     pub base_id: String,
     pub tensors: Vec<VerifyTensor>,
     pub passed: bool,
+    /// On-disk size that was checked against `max_bytes` (`None` = not checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
+    /// File-level failures (e.g. byte budget). Per-tensor reasons live below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_reasons: Vec<String>,
+}
+
+/// Common-prefix fraction of two greedy token streams: 1.0 = identical.
+/// Late-diverging generations (the surgical-edit signature) score high;
+/// early divergence scores low.
+pub fn token_agreement(a: &[u32], b: &[u32]) -> f32 {
+    let n = a.len().max(b.len());
+    if n == 0 {
+        return 1.0;
+    }
+    let mut same = 0usize;
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x != y {
+            break;
+        }
+        same += 1;
+    }
+    same as f32 / n as f32
+}
+
+/// Verify a mode file on disk: base binding, per-tensor budgets, file size.
+pub fn verify_file(
+    path: &Path,
+    base_id: &str,
+    weights: &HashMap<String, (Vec<usize>, Vec<f32>)>,
+    budgets: &VerifyBudgets,
+) -> Result<VerifyReport> {
+    let bytes = std::fs::metadata(path)
+        .with_context(|| format!("statting {}", path.display()))?
+        .len();
+    let mode = load(path)?;
+    let mut rep = verify(&mode, base_id, weights, budgets)?;
+    rep.file_bytes = Some(bytes);
+    if let Some(max) = budgets.max_bytes {
+        if bytes > max {
+            rep.file_reasons.push(format!("file_bytes {bytes} > budget {max}"));
+            rep.passed = false;
+        }
+    }
+    Ok(rep)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -98,40 +149,41 @@ pub fn verify(
         let numel = base.len();
         p.validate(numel)?;
         let _ = shape;
+        // Materialize the dense delta (shared with load-time application):
+        // direction/LoRA patches are inherently dense, so they are judged on
+        // bytes + drift, never on touched fraction.
+        let deltas: Vec<f64> = weightsmithy_core::materialize_deltas(base, p, &mode.name)?
+            .into_iter()
+            .map(|d| d as f64)
+            .collect();
         let mut max_d = 0.0f32;
         let mut sum_sq_base = 0.0f64;
         let mut sum_sq_delta = 0.0f64;
-        // Build sparse delta map for norm math.
-        let mut delta = vec![0.0f64; numel];
-        for (idx, d) in p.indices.iter().zip(p.deltas.iter()) {
-            delta[*idx as usize] += *d as f64;
-            if d.abs() > max_d {
-                max_d = d.abs();
-            }
-            if d.abs() > budgets.max_abs_delta {
-                // collected below as failure
-            }
-        }
-        for idx in &p.zeroed {
-            let d = -(base[*idx as usize] as f64);
-            delta[*idx as usize] = d;
-            if (d as f32).abs() > max_d {
-                max_d = d as f32;
-            }
-        }
-        for (b, d) in base.iter().zip(delta.iter()) {
+        for (b, d) in base.iter().zip(deltas.iter()) {
             sum_sq_base += (*b as f64) * (*b as f64);
             sum_sq_delta += d * d;
+            let a = d.abs() as f32;
+            if a > max_d {
+                max_d = a;
+            }
         }
         let norm_drift = if sum_sq_base < 1e-18 {
             if sum_sq_delta > 1e-18 { f32::INFINITY } else { 0.0 }
         } else {
             (sum_sq_delta.sqrt() / sum_sq_base.sqrt()) as f32
         };
-        let touched = p.indices.len() + p.zeroed.len();
-        let frac = touched as f32 / numel.max(1) as f32;
+        let (touched, frac) = match p.kind {
+            weightsmithy_core::PatchKind::Sparse => {
+                let t = p.indices.len() + p.zeroed.len();
+                (t, t as f32 / numel.max(1) as f32)
+            }
+            // Inherently dense: report full coverage, exempt from the fraction budget.
+            weightsmithy_core::PatchKind::Direction | weightsmithy_core::PatchKind::Lora => (numel, 0.0),
+        };
         let mut reasons = Vec::new();
-        if frac > budgets.max_touched_fraction {
+        if matches!(p.kind, weightsmithy_core::PatchKind::Sparse)
+            && frac > budgets.max_touched_fraction
+        {
             reasons.push(format!("touched_fraction {frac:.4} > budget {:.4}", budgets.max_touched_fraction));
         }
         if max_d > budgets.max_abs_delta {
@@ -141,7 +193,7 @@ pub fn verify(
             reasons.push(format!("norm_drift {norm_drift:.4} > budget {:.4}", budgets.max_norm_drift));
         }
         // Non-finite deltas always fail.
-        if p.deltas.iter().any(|d| !d.is_finite()) {
+        if deltas.iter().any(|d| !d.is_finite()) {
             reasons.push("non-finite delta".to_string());
         }
         let passed = reasons.is_empty();
@@ -157,7 +209,7 @@ pub fn verify(
             reasons,
         });
     }
-    Ok(VerifyReport { mode: mode.name.clone(), base_id: base_id.to_string(), tensors, passed: all_ok })
+    Ok(VerifyReport { mode: mode.name.clone(), base_id: base_id.to_string(), tensors, passed: all_ok, file_bytes: None, file_reasons: Vec::new() })
 }
 
 #[cfg(test)]
@@ -174,12 +226,8 @@ mod tests {
             name: "terse".into(),
             base_sha256: "sha256:abc".into(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "w".into(),
-                indices: vec![1],
-                deltas: vec![0.5],
-                zeroed: vec![2],
-            }],
+            patches: vec![TensorPatch::sparse("w", vec![1], vec![0.5], vec![2])],
+            fidelity: None,
         };
         save(&m, &p).unwrap();
         let back = load(&p).unwrap();
@@ -194,12 +242,8 @@ mod tests {
             name: "big".into(),
             base_sha256: "sha256:abc".into(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "w".into(),
-                indices: vec![0, 1, 2, 3],
-                deltas: vec![100.0, 100.0, 100.0, 100.0],
-                zeroed: vec![],
-            }],
+            patches: vec![TensorPatch::sparse("w", vec![0, 1, 2, 3], vec![100.0, 100.0, 100.0, 100.0], vec![])],
+            fidelity: None,
         };
         let mut w = HashMap::new();
         w.insert("w".to_string(), (vec![4], vec![1.0, 1.0, 1.0, 1.0]));
@@ -214,16 +258,74 @@ mod tests {
             name: "small".into(),
             base_sha256: "sha256:abc".into(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "w".into(),
-                indices: vec![0],
-                deltas: vec![0.1],
-                zeroed: vec![],
-            }],
+            patches: vec![TensorPatch::sparse("w", vec![0], vec![0.1], vec![])],
+            fidelity: None,
         };
         let mut w = HashMap::new();
         w.insert("w".to_string(), (vec![4], vec![1.0, 1.0, 1.0, 1.0]));
         let rep = verify(&mode, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
         assert!(rep.passed);
+    }
+
+    #[test]
+    fn verify_lora_small_passes_blowup_fails() {
+        // Rank-1 on 4-elem tensor (out=2, in=2): tiny factors pass.
+        let small = ModeFile {
+            name: "ls".into(),
+            base_sha256: "sha256:abc".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::lora("w", 1, 1.0, vec![0.1, 0.1], vec![0.1, 0.1])],
+            fidelity: None,
+        };
+        let mut w = HashMap::new();
+        w.insert("w".to_string(), (vec![4], vec![1.0, 1.0, 1.0, 1.0]));
+        let rep = verify(&small, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
+        assert!(rep.passed, "{:?}", rep.tensors[0].reasons);
+        // Same shape, huge factors -> norm drift + max delta fail.
+        let big = ModeFile {
+            name: "lb".into(),
+            base_sha256: "sha256:abc".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::lora("w", 1, 1.0, vec![10.0, 10.0], vec![10.0, 10.0])],
+            fidelity: None,
+        };
+        let rep2 = verify(&big, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
+        assert!(!rep2.passed);
+    }
+
+    #[test]
+    fn token_agreement_prefix_fraction() {
+        assert!((token_agreement(&[1, 2, 3], &[1, 2, 3]) - 1.0).abs() < 1e-6);
+        assert!((token_agreement(&[1, 2, 3, 4], &[1, 2, 9, 9]) - 0.5).abs() < 1e-6);
+        assert!((token_agreement(&[1], &[2]) - 0.0).abs() < 1e-6);
+        assert!((token_agreement(&[], &[]) - 1.0).abs() < 1e-6);
+        assert!((token_agreement(&[1], &[]) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn verify_file_enforces_byte_budget() {
+        let dir = std::env::temp_dir().join("weightsmithy-verify-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = ModeFile {
+            name: "m".into(),
+            base_sha256: "sha256:abc".into(),
+            format_version: 1,
+            patches: vec![TensorPatch::sparse("w", vec![0], vec![0.1], vec![])],
+            fidelity: None,
+        };
+        let p = dir.join("m.json");
+        save(&mode, &p).unwrap();
+        let mut w = HashMap::new();
+        w.insert("w".to_string(), (vec![4], vec![1.0, 1.0, 1.0, 1.0]));
+        // No budget: passes, size recorded.
+        let budgets = VerifyBudgets::default();
+        let rep = verify_file(&p, "sha256:abc", &w, &budgets).unwrap();
+        assert!(rep.passed);
+        assert!(rep.file_bytes.unwrap() > 0);
+        // Absurdly small budget: fails on bytes with a file-level reason.
+        let tight = VerifyBudgets { max_bytes: Some(10), ..Default::default() };
+        let rep2 = verify_file(&p, "sha256:abc", &w, &tight).unwrap();
+        assert!(!rep2.passed);
+        assert!(rep2.file_reasons.iter().any(|r| r.contains("file_bytes")));
     }
 }

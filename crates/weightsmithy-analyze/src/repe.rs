@@ -41,6 +41,8 @@ pub struct Direction {
     pub vector: Vec<f32>,
     /// Mean cosine of per-pair diffs to final vector — separability signal.
     pub mean_cosine: f32,
+    #[serde(default)]
+    pub seed: u64,
 }
 
 impl ContrastCapture {
@@ -166,6 +168,7 @@ pub fn extract_direction(cap: &ContrastCapture, method: &str) -> anyhow::Result<
         n_pairs: diffs.len(),
         vector,
         mean_cosine,
+        seed: cap.seed,
     })
 }
 

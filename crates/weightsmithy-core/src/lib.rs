@@ -117,46 +117,237 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Mode v1: sparse per-neuron/element overlays.
+// Modes: sparse per-neuron overlays (v1) + direction overlays (v2).
 // ---------------------------------------------------------------------------
 
-/// Current Mode file format version.
-pub const MODE_FORMAT_VERSION: u32 = 1;
+/// Current Mode file format version. v1 files (no `kind` field) load unchanged.
+pub const MODE_FORMAT_VERSION: u32 = 2;
+const MODE_FORMAT_MIN: u32 = 1;
 
-/// One tensor's sparse overlay.
+/// How a patch's edit is encoded. Sparse stores the delta; direction and LoRA
+/// store low-dimensional generators and materialize the delta at load.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum PatchKind {
+    #[default]
+    #[serde(rename = "sparse-coo")]
+    Sparse,
+    #[serde(rename = "direction")]
+    Direction,
+    #[serde(rename = "lora")]
+    Lora,
+}
+
+fn default_alpha() -> f32 {
+    1.0
+}
+
+/// Provenance for direction patches: how the direction was found.
+/// Recorded automatically by `bake-mode --from-direction`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirectionProvenance {
+    pub concept: String,
+    pub method: String,
+    pub mean_cosine: f32,
+    pub activation_key: String,
+    pub seed: u64,
+}
+
+/// Low-rank adapter payload: `delta = (alpha/rank) * B @ A` with
+/// `A: (rank, in)`, `B: (out, rank)` row-major. Same math as standard LoRA,
+/// applied to dequantized weights at load — works on every linear layer
+/// (q/k/v/o, gate/up/down), which is the grug/caveman/swift coverage story.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoraData {
+    pub rank: usize,
+    pub alpha: f32,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+/// One tensor's overlay.
 ///
-/// - `indices`/`deltas`: flat (row-major) indices with additive deltas:
-///   `patched[i] = base[i] + delta`.
-/// - `zeroed`: flat indices forced to 0.0 (weight "off" toggles).
-///   Applied after deltas, so off always wins within a single patch.
+/// - `kind: sparse` (v1 shape): `indices`/`deltas` flat row-major additive
+///   deltas (`patched[i] = base[i] + delta`); `zeroed` forces 0.0 ("off"
+///   toggles), applied after deltas so off wins within a patch.
 ///   Across stacked modes, later modes win (see `apply_stack`).
+/// - `kind: direction`: `vector` (unit residual-stream direction, dim = out
+///   rows) + `alpha` is materialized at load as the rank-1 abliteration
+///   projection `W' = (I - alpha·r·rᵀ)W`. Only `rule: "biproj"` (residual
+///   writers: `o_proj`, `down_proj`) is supported; anything else is refused.
+///   `indices`/`deltas`/`zeroed`/`lora` must be empty for this kind.
+/// - `kind: lora`: `lora` payload applied as `W' = W + (alpha/rank)·B·A` at
+///   load. Valid on any linear layer. Other sparse/direction fields must be
+///   empty for this kind.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TensorPatch {
     pub tensor: String,
+    #[serde(default)]
+    pub kind: PatchKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indices: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deltas: Vec<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zeroed: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector: Option<Vec<f32>>,
+    #[serde(default = "default_alpha")]
+    pub alpha: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<DirectionProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora: Option<LoraData>,
 }
 
 impl TensorPatch {
-    pub fn validate(&self, numel: usize) -> Result<()> {
-        if self.indices.len() != self.deltas.len() {
-            anyhow::bail!(
-                "patch for '{}': indices len {} != deltas len {}",
-                self.tensor,
-                self.indices.len(),
-                self.deltas.len()
-            );
+    pub fn sparse(tensor: &str, indices: Vec<u64>, deltas: Vec<f32>, zeroed: Vec<u64>) -> Self {
+        Self {
+            tensor: tensor.to_string(),
+            kind: PatchKind::Sparse,
+            indices,
+            deltas,
+            zeroed,
+            vector: None,
+            alpha: 1.0,
+            rule: None,
+            provenance: None,
+            lora: None,
         }
-        for &i in self.indices.iter().chain(self.zeroed.iter()) {
-            if (i as usize) >= numel {
-                anyhow::bail!(
-                    "patch for '{}': flat index {} out of bounds (numel {})",
-                    self.tensor,
-                    i,
-                    numel
-                );
+    }
+
+    pub fn direction(
+        tensor: &str,
+        vector: Vec<f32>,
+        alpha: f32,
+        provenance: Option<DirectionProvenance>,
+    ) -> Self {
+        Self {
+            tensor: tensor.to_string(),
+            kind: PatchKind::Direction,
+            indices: Vec::new(),
+            deltas: Vec::new(),
+            zeroed: Vec::new(),
+            vector: Some(vector),
+            alpha,
+            rule: Some("biproj".to_string()),
+            provenance,
+            lora: None,
+        }
+    }
+
+    pub fn lora(tensor: &str, rank: usize, alpha: f32, a: Vec<f32>, b: Vec<f32>) -> Self {
+        Self {
+            tensor: tensor.to_string(),
+            kind: PatchKind::Lora,
+            indices: Vec::new(),
+            deltas: Vec::new(),
+            zeroed: Vec::new(),
+            vector: None,
+            alpha,
+            rule: None,
+            provenance: None,
+            lora: Some(LoraData { rank, alpha, a, b }),
+        }
+    }
+
+    pub fn validate(&self, numel: usize) -> Result<()> {
+        match self.kind {
+            PatchKind::Sparse => {
+                if self.indices.len() != self.deltas.len() {
+                    anyhow::bail!(
+                        "patch for '{}': indices len {} != deltas len {}",
+                        self.tensor,
+                        self.indices.len(),
+                        self.deltas.len()
+                    );
+                }
+                for &i in self.indices.iter().chain(self.zeroed.iter()) {
+                    if (i as usize) >= numel {
+                        anyhow::bail!(
+                            "patch for '{}': flat index {} out of bounds (numel {})",
+                            self.tensor,
+                            i,
+                            numel
+                        );
+                    }
+                }
+                if self.vector.is_some() || self.lora.is_some() {
+                    anyhow::bail!("patch for '{}': sparse kind must not carry a vector/lora payload", self.tensor);
+                }
+            }
+            PatchKind::Direction => {
+                if !self.indices.is_empty()
+                    || !self.deltas.is_empty()
+                    || !self.zeroed.is_empty()
+                    || self.lora.is_some()
+                {
+                    anyhow::bail!(
+                        "patch for '{}': direction kind must not carry indices/deltas/zeroed/lora",
+                        self.tensor
+                    );
+                }
+                let v = self.vector.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("patch for '{}': direction kind needs a vector", self.tensor)
+                })?;
+                if v.is_empty() || numel % v.len() != 0 {
+                    anyhow::bail!(
+                        "patch for '{}': direction dim {} incompatible with numel {}",
+                        self.tensor,
+                        v.len(),
+                        numel
+                    );
+                }
+                match self.rule.as_deref().unwrap_or("biproj") {
+                    "biproj" => {}
+                    other => anyhow::bail!(
+                        "patch for '{}': unknown direction rule '{other}' (only 'biproj' on residual writers is supported)",
+                        self.tensor
+                    ),
+                }
+                if !self.alpha.is_finite() {
+                    anyhow::bail!("patch for '{}': non-finite alpha", self.tensor);
+                }
+            }
+            PatchKind::Lora => {
+                if !self.indices.is_empty()
+                    || !self.deltas.is_empty()
+                    || !self.zeroed.is_empty()
+                    || self.vector.is_some()
+                {
+                    anyhow::bail!(
+                        "patch for '{}': lora kind must only carry the lora payload",
+                        self.tensor
+                    );
+                }
+                let l = self.lora.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("patch for '{}': lora kind needs a lora payload", self.tensor)
+                })?;
+                if l.rank == 0 {
+                    anyhow::bail!("patch for '{}': lora rank must be > 0", self.tensor);
+                }
+                if !l.alpha.is_finite() {
+                    anyhow::bail!("patch for '{}': non-finite lora alpha", self.tensor);
+                }
+                if l.a.len() % l.rank != 0 || l.b.len() % l.rank != 0 {
+                    anyhow::bail!(
+                        "patch for '{}': lora payload lens {} / {} not multiples of rank {}",
+                        self.tensor,
+                        l.a.len(),
+                        l.b.len(),
+                        l.rank
+                    );
+                }
+                let inn = l.a.len() / l.rank;
+                let out = l.b.len() / l.rank;
+                if inn == 0 || out == 0 || inn * out != numel {
+                    anyhow::bail!(
+                        "patch for '{}': lora shapes (out={out}, in={inn}, rank={}) incompatible with numel {numel}",
+                        self.tensor,
+                        l.rank
+                    );
+                }
             }
         }
         Ok(())
@@ -170,6 +361,29 @@ pub struct ModeFile {
     pub base_sha256: String,
     pub format_version: u32,
     pub patches: Vec<TensorPatch>,
+    /// Fidelity evidence for approximate modes (sparsified/quantized edits):
+    /// proves the mode preserves behavior. Attached by `fidelity --attach`,
+    /// enforced by `verify --require-fidelity`. Exact encodings may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<FidelityReport>,
+}
+
+/// Measured behavior-preservation of a mode: greedy generation agreement plus
+/// perplexity drift on a calibration text, base vs patched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FidelityReport {
+    /// Prompts the agreement was measured on.
+    pub prompts: usize,
+    /// Mean common-prefix fraction of greedy generations (1.0 = identical).
+    pub agreement: f32,
+    /// Perplexity of the calibration text under base and patched weights.
+    pub base_ppl: f32,
+    pub patched_ppl: f32,
+    /// (patched - base) / base; negative means the mode improved modeling.
+    pub ppl_delta_frac: f32,
+    /// Seed used for the (deterministic, greedy) comparison.
+    pub seed: u64,
+    pub passed: bool,
 }
 
 impl ModeFile {
@@ -179,14 +393,16 @@ impl ModeFile {
             base_sha256: base_sha256.to_string(),
             format_version: MODE_FORMAT_VERSION,
             patches: Vec::new(),
+            fidelity: None,
         }
     }
 
     pub fn validate_format(&self) -> Result<()> {
-        if self.format_version != MODE_FORMAT_VERSION {
+        if !(MODE_FORMAT_MIN..=MODE_FORMAT_VERSION).contains(&self.format_version) {
             anyhow::bail!(
-                "unsupported mode format_version {} (expected {})",
+                "unsupported mode format_version {} (expected {}..={})",
                 self.format_version,
+                MODE_FORMAT_MIN,
                 MODE_FORMAT_VERSION
             );
         }
@@ -195,6 +411,110 @@ impl ModeFile {
         }
         Ok(())
     }
+}
+
+/// Dense rank-1 abliteration deltas for `W` (flat row-major, `numel` entries):
+/// `delta[i] = -alpha * r[i / inn] * (r^T W)[i % inn]`, where `out = dim(r)`,
+/// `inn = numel / out`. Shared by baking (then sparsified) and load-time
+/// materialization of `direction` patches (applied dense).
+pub fn projection_deltas(weights: &[f32], direction: &[f32], alpha: f32) -> Vec<f32> {
+    let out = direction.len().max(1);
+    let inn = weights.len() / out;
+    let mut rtw = vec![0.0f64; inn];
+    for i in 0..out {
+        let r = direction[i] as f64;
+        if r == 0.0 {
+            continue;
+        }
+        for j in 0..inn {
+            rtw[j] += r * weights[i * inn + j] as f64;
+        }
+    }
+    let mut deltas = vec![0.0f32; weights.len()];
+    for i in 0..out {
+        let r = direction[i] as f64;
+        if r == 0.0 {
+            continue;
+        }
+        for j in 0..inn {
+            deltas[i * inn + j] = (-(alpha as f64) * r * rtw[j]) as f32;
+        }
+    }
+    deltas
+}
+
+/// Dense LoRA deltas for `W` (flat row-major, `numel` entries):
+/// `delta = (alpha/rank) * B @ A` with `A: (rank, in)`, `B: (out, rank)`.
+pub fn lora_deltas(weights_len: usize, lora: &LoraData) -> Result<Vec<f32>> {
+    let r = lora.rank;
+    if r == 0 {
+        anyhow::bail!("lora rank must be > 0");
+    }
+    if lora.a.len() % r != 0 || lora.b.len() % r != 0 {
+        anyhow::bail!("lora payload lens not multiples of rank {r}");
+    }
+    let inn = lora.a.len() / r;
+    let out = lora.b.len() / r;
+    if inn * out != weights_len {
+        anyhow::bail!(
+            "lora shapes (out={out}, in={inn}, rank={r}) incompatible with numel {weights_len}"
+        );
+    }
+    let scale = (lora.alpha as f64) / (r as f64);
+    let mut deltas = vec![0.0f32; weights_len];
+    for i in 0..out {
+        for j in 0..inn {
+            let mut acc = 0.0f64;
+            for k in 0..r {
+                acc += lora.b[i * r + k] as f64 * lora.a[k * inn + j] as f64;
+            }
+            deltas[i * inn + j] = (scale * acc) as f32;
+        }
+    }
+    Ok(deltas)
+}
+
+/// Materialize any patch kind into a dense delta vector over `base`.
+/// Used by load-time application and by the verify gate's drift math.
+pub fn materialize_deltas(base: &[f32], p: &TensorPatch, mode_name: &str) -> Result<Vec<f32>> {
+    match p.kind {
+        PatchKind::Sparse => {
+            let mut delta = vec![0.0f32; base.len()];
+            for (&idx, &d) in p.indices.iter().zip(p.deltas.iter()) {
+                delta[idx as usize] += d;
+            }
+            for &idx in &p.zeroed {
+                delta[idx as usize] = -base[idx as usize];
+            }
+            Ok(delta)
+        }
+        PatchKind::Direction => {
+            let r = p.vector.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("mode '{mode_name}': direction patch '{}' has no vector", p.tensor)
+            })?;
+            Ok(projection_deltas(base, r, p.alpha))
+        }
+        PatchKind::Lora => {
+            let l = p.lora.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("mode '{mode_name}': lora patch '{}' has no payload", p.tensor)
+            })?;
+            lora_deltas(base.len(), l)
+        }
+    }
+}
+
+/// Apply one patch to a single resident tensor. Dense kinds (direction, LoRA)
+/// materialize from the *current* weights at load time.
+fn apply_patch(v: &mut [f32], p: &TensorPatch, mode_name: &str) -> Result<usize> {
+    let deltas = materialize_deltas(v, p, mode_name)?;
+    let touched = match p.kind {
+        PatchKind::Sparse => p.indices.len() + p.zeroed.len(),
+        PatchKind::Direction | PatchKind::Lora => v.len(),
+    };
+    for (x, d) in v.iter_mut().zip(deltas.iter()) {
+        *x += d;
+    }
+    Ok(touched)
 }
 
 /// Apply one mode in-memory. Returns per-tensor touched counts.
@@ -209,26 +529,30 @@ pub fn apply_mode(
             anyhow::anyhow!("mode '{}': tensor '{}' not in base", mode.name, p.tensor)
         })?;
         p.validate(v.len())?;
-        for (&idx, &delta) in p.indices.iter().zip(p.deltas.iter()) {
-            v[idx as usize] += delta;
-        }
-        for &idx in &p.zeroed {
-            v[idx as usize] = 0.0;
-        }
-        touched.push((p.tensor.clone(), p.indices.len() + p.zeroed.len()));
+        touched.push((p.tensor.clone(), apply_patch(v, p, &mode.name)?));
     }
     Ok(touched)
 }
 
+/// What a stacked mode has already written to a tensor.
+#[derive(Default)]
+enum Written {
+    #[default]
+    None,
+    Sparse(std::collections::HashSet<u64>),
+    /// A dense patch (direction, LoRA) rewrote the whole tensor.
+    Full,
+}
+
 /// Apply a stack of modes in order; later modes win on overlap.
-/// Returns a conflict log describing overwritten flat indices.
+/// Returns a conflict log describing overwritten flat indices (or whole-tensor
+/// overwrites for direction patches).
 pub fn apply_stack(
     weights: &mut std::collections::HashMap<String, Vec<f32>>,
     modes: &[ModeFile],
 ) -> Result<Vec<String>> {
     let mut log = Vec::new();
-    let mut written: std::collections::HashMap<String, std::collections::HashSet<u64>> =
-        std::collections::HashMap::new();
+    let mut written: std::collections::HashMap<String, Written> = std::collections::HashMap::new();
     for mode in modes {
         mode.validate_format()?;
         for p in &mode.patches {
@@ -237,23 +561,59 @@ pub fn apply_stack(
             })?;
             p.validate(v.len())?;
             let entry = written.entry(p.tensor.clone()).or_default();
-            for (&idx, &delta) in p.indices.iter().zip(p.deltas.iter()) {
-                if !entry.insert(idx) {
-                    log.push(format!(
-                        "{}: index {} overwritten by later mode '{}'",
-                        p.tensor, idx, mode.name
-                    ));
+            match p.kind {
+                PatchKind::Sparse => {
+                    let set = match entry {
+                        Written::None => {
+                            *entry = Written::Sparse(std::collections::HashSet::new());
+                            match entry {
+                                Written::Sparse(s) => s,
+                                _ => unreachable!(),
+                            }
+                        }
+                        Written::Sparse(s) => s,
+                        Written::Full => {
+                            log.push(format!(
+                                "{}: fully overwritten by later mode '{}' (previous dense patch)",
+                                p.tensor, mode.name
+                            ));
+                            apply_patch(v, p, &mode.name)?;
+                            continue;
+                        }
+                    };
+                    for (&idx, &delta) in p.indices.iter().zip(p.deltas.iter()) {
+                        if !set.insert(idx) {
+                            log.push(format!(
+                                "{}: index {} overwritten by later mode '{}'",
+                                p.tensor, idx, mode.name
+                            ));
+                        }
+                        v[idx as usize] += delta;
+                    }
+                    for &idx in &p.zeroed {
+                        if !set.insert(idx) {
+                            log.push(format!(
+                                "{}: index {} overwritten by later mode '{}'",
+                                p.tensor, idx, mode.name
+                            ));
+                        }
+                        v[idx as usize] = 0.0;
+                    }
                 }
-                v[idx as usize] += delta;
-            }
-            for &idx in &p.zeroed {
-                if !entry.insert(idx) {
-                    log.push(format!(
-                        "{}: index {} overwritten by later mode '{}'",
-                        p.tensor, idx, mode.name
-                    ));
+                PatchKind::Direction | PatchKind::Lora => {
+                    match entry {
+                        Written::None => {}
+                        Written::Sparse(s) if s.is_empty() => {}
+                        _ => {
+                            log.push(format!(
+                                "{}: fully overwritten by later mode '{}' (dense {:?} patch)",
+                                p.tensor, mode.name, p.kind
+                            ));
+                        }
+                    }
+                    apply_patch(v, p, &mode.name)?;
+                    *entry = Written::Full;
                 }
-                v[idx as usize] = 0.0;
             }
         }
     }
@@ -263,6 +623,28 @@ pub fn apply_stack(
 // ---------------------------------------------------------------------------
 // Phase 2: RepE direction -> weight patch baking.
 // ---------------------------------------------------------------------------
+
+/// Rank-1 LoRA factorization of an abliteration projection: returns
+/// `(A_row, B_col)` with `B = r` and `A = -(r^T W)`, so that with lora
+/// alpha the materialized delta equals the projection delta
+/// `-alpha * r * (r^T W)`. Lets a RepE direction ship as a standard
+/// rank-1 adapter instead of a sparse patch.
+pub fn lora_from_projection(weights: &[f32], direction: &[f32], alpha: f32) -> (Vec<f32>, Vec<f32>) {
+    let out = direction.len().max(1);
+    let inn = weights.len() / out.max(1);
+    let mut rtw = vec![0.0f64; inn];
+    for i in 0..out {
+        let r = direction[i] as f64;
+        if r == 0.0 {
+            continue;
+        }
+        for j in 0..inn {
+            rtw[j] += r * weights[i * inn + j] as f64;
+        }
+    }
+    let a: Vec<f32> = rtw.into_iter().map(|x| (-(alpha as f64) * x) as f32).collect();
+    (a, direction.to_vec())
+}
 
 /// Bake a residual-stream direction into a residual-writing weight matrix.
 ///
@@ -300,38 +682,44 @@ pub fn bake_projection_patch(
             direction.len()
         );
     }
-    // r^T W : [in]
-    let mut rtw = vec![0.0f64; inn];
-    for i in 0..out {
-        let r = direction[i] as f64;
-        if r == 0.0 {
-            continue;
-        }
-        for j in 0..inn {
-            rtw[j] += r * weights[i * inn + j] as f64;
-        }
-    }
+    let dense = projection_deltas(weights, direction, alpha);
     let mut indices = Vec::new();
     let mut deltas = Vec::new();
-    for i in 0..out {
-        let r = direction[i] as f64;
-        if r == 0.0 {
-            continue;
-        }
-        for j in 0..inn {
-            let d = -(alpha as f64) * r * rtw[j];
-            if d.abs() >= threshold as f64 {
-                indices.push((i * inn + j) as u64);
-                deltas.push(d as f32);
-            }
+    for (i, &d) in dense.iter().enumerate() {
+        if (d as f64).abs() >= threshold as f64 {
+            indices.push(i as u64);
+            deltas.push(d);
         }
     }
-    Ok(TensorPatch { tensor: tensor.to_string(), indices, deltas, zeroed: Vec::new() })
+    Ok(TensorPatch::sparse(tensor, indices, deltas, Vec::new()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fidelity_report_roundtrips_on_mode() {
+        let mut m = ModeFile::new("f", "x");
+        m.fidelity = Some(FidelityReport {
+            prompts: 4,
+            agreement: 0.9,
+            base_ppl: 5.0,
+            patched_ppl: 5.1,
+            ppl_delta_frac: 0.02,
+            seed: 42,
+            passed: true,
+        });
+        let text = serde_json::to_string(&m).unwrap();
+        let back: ModeFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(m, back);
+        // And files without the field (all existing v1/v2 files) still parse.
+        let bare: ModeFile = serde_json::from_str(
+            r#"{"name":"b","base_sha256":"x","format_version":1,"patches":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.fidelity, None);
+    }
 
     #[test]
     fn stats_basic() {
@@ -359,23 +747,15 @@ mod tests {
             name: "m1".into(),
             base_sha256: "x".into(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "a".into(),
-                indices: vec![0],
-                deltas: vec![1.0],
-                zeroed: vec![],
-            }],
+            patches: vec![TensorPatch::sparse("a", vec![0], vec![1.0], vec![])],
+            fidelity: None,
         };
         let m2 = ModeFile {
             name: "m2".into(),
             base_sha256: "x".into(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "a".into(),
-                indices: vec![0],
-                deltas: vec![10.0],
-                zeroed: vec![2],
-            }],
+            patches: vec![TensorPatch::sparse("a", vec![0], vec![10.0], vec![2])],
+            fidelity: None,
         };
         let log = apply_stack(&mut w, &[m1, m2]).unwrap();
         assert_eq!(w["a"], vec![12.0, 1.0, 0.0]);
@@ -394,12 +774,8 @@ mod tests {
             name: "o".into(),
             base_sha256: "x".into(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "a".into(),
-                indices: vec![99],
-                deltas: vec![1.0],
-                zeroed: vec![],
-            }],
+            patches: vec![TensorPatch::sparse("a", vec![99], vec![1.0], vec![])],
+            fidelity: None,
         };
         assert!(apply_mode(&mut w, &oob).is_err());
     }
@@ -420,5 +796,174 @@ mod tests {
         // Huge threshold -> empty patch (still valid, zero touched).
         let p = bake_projection_patch("m", &[2, 2], &w, &[1.0, 0.0], 1.0, 10.0).unwrap();
         assert!(p.indices.is_empty());
+    }
+
+    #[test]
+    fn direction_apply_matches_manual_projection() {
+        // W = I_2, r = [1,0], alpha 1 -> row0 zeroed, row1 kept.
+        let mut w = std::collections::HashMap::new();
+        w.insert("m".to_string(), vec![1.0, 0.0, 0.0, 1.0]);
+        let mode = ModeFile {
+            name: "d".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::direction("m", vec![1.0, 0.0], 1.0, None)],
+            fidelity: None,
+        };
+        let touched = apply_mode(&mut w, &mode).unwrap();
+        assert_eq!(touched, vec![("m".to_string(), 4)]);
+        assert_eq!(w["m"], vec![0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn direction_validates_dim_and_rule() {
+        let bad_dim = TensorPatch::direction("m", vec![1.0, 0.0, 0.0], 1.0, None);
+        assert!(bad_dim.validate(4).is_err());
+        let mut bad_rule = TensorPatch::direction("m", vec![1.0, 0.0], 1.0, None);
+        bad_rule.rule = Some("steer-add".to_string());
+        assert!(bad_rule.validate(4).is_err());
+        let mut mixed = TensorPatch::direction("m", vec![1.0, 0.0], 1.0, None);
+        mixed.indices = vec![0];
+        mixed.deltas = vec![1.0];
+        assert!(mixed.validate(4).is_err());
+        let ok = TensorPatch::direction("m", vec![1.0, 0.0], 0.5, None);
+        assert!(ok.validate(4).is_ok());
+    }
+
+    #[test]
+    fn stack_logs_full_overwrites() {
+        let mut w = std::collections::HashMap::new();
+        w.insert("a".to_string(), vec![1.0, 0.0, 0.0, 1.0]);
+        let m1 = ModeFile {
+            name: "m1".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::sparse("a", vec![0], vec![5.0], vec![])],
+            fidelity: None,
+        };
+        let m2 = ModeFile {
+            name: "m2".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::direction("a", vec![0.0, 1.0], 1.0, None)],
+            fidelity: None,
+        };
+        let log = apply_stack(&mut w, &[m1, m2]).unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("fully overwritten") && log[0].contains("m2"));
+        // Direction applied after the sparse add.
+        assert!((w["a"][0] - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v1_json_loads_without_kind() {
+        // A v1 file has no `kind`/`vector` fields: must parse as sparse.
+        let text = r#"{"name":"v","base_sha256":"x","format_version":1,
+            "patches":[{"tensor":"a","indices":[2],"deltas":[0.5]}]}"#;
+        let m: ModeFile = serde_json::from_str(text).unwrap();
+        assert_eq!(m.patches[0].kind, PatchKind::Sparse);
+        let mut w = std::collections::HashMap::new();
+        w.insert("a".to_string(), vec![1.0, 1.0, 1.0]);
+        apply_mode(&mut w, &m).unwrap();
+        assert_eq!(w["a"], vec![1.0, 1.0, 1.5]);
+    }
+
+    #[test]
+    fn v2_direction_roundtrips() {
+        let m = ModeFile {
+            name: "d".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::direction(
+                "a",
+                vec![0.0, 1.0],
+                0.3,
+                Some(DirectionProvenance {
+                    concept: "t".into(),
+                    method: "top-pc".into(),
+                    mean_cosine: 0.9,
+                    activation_key: "b.1".into(),
+                    seed: 7,
+                }),
+            )],
+            fidelity: None,
+        };
+        let text = serde_json::to_string_pretty(&m).unwrap();
+        assert!(text.contains("\"direction\""));
+        let back: ModeFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(m, back);
+    }
+
+    #[test]
+    fn lora_apply_matches_hand_matmul() {
+        // W = I_2, B = [[1],[0]] (out=2, r=1), A = [[2, 3]] (r=1, in=2),
+        // alpha=2 -> delta = (2/1) * B@A = [[4,6],[0,0]].
+        let mut w = std::collections::HashMap::new();
+        w.insert("m".to_string(), vec![1.0, 0.0, 0.0, 1.0]);
+        let mode = ModeFile {
+            name: "l".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::lora("m", 1, 2.0, vec![2.0, 3.0], vec![1.0, 0.0])],
+            fidelity: None,
+        };
+        let touched = apply_mode(&mut w, &mode).unwrap();
+        assert_eq!(touched, vec![("m".to_string(), 4)]);
+        assert_eq!(w["m"], vec![5.0, 6.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn lora_validates_shapes() {
+        let good = TensorPatch::lora("m", 2, 1.0, vec![1.0; 2 * 3], vec![1.0; 4 * 2]);
+        assert!(good.validate(4 * 3).is_ok());
+        let mut bad_rank = TensorPatch::lora("m", 0, 1.0, vec![], vec![]);
+        assert!(bad_rank.validate(4).is_err());
+        bad_rank.lora.as_mut().unwrap().rank = 2;
+        let bad_len = TensorPatch::lora("m", 2, 1.0, vec![1.0; 5], vec![1.0; 8]);
+        assert!(bad_len.validate(12).is_err());
+        let bad_numel = TensorPatch::lora("m", 2, 1.0, vec![1.0; 6], vec![1.0; 8]);
+        assert!(bad_numel.validate(10).is_err()); // 3*4=12 != 10
+        let mut mixed = TensorPatch::lora("m", 1, 1.0, vec![1.0], vec![1.0]);
+        mixed.indices = vec![0];
+        assert!(mixed.validate(1).is_err());
+    }
+
+    #[test]
+    fn lora_stack_conflicts_as_full() {
+        let mut w = std::collections::HashMap::new();
+        w.insert("a".to_string(), vec![1.0, 0.0, 0.0, 1.0]);
+        let m1 = ModeFile {
+            name: "m1".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::lora("a", 1, 1.0, vec![1.0, 0.0], vec![0.0, 1.0])],
+            fidelity: None,
+        };
+        let m2 = ModeFile {
+            name: "m2".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::sparse("a", vec![0], vec![9.0], vec![])],
+            fidelity: None,
+        };
+        let log = apply_stack(&mut w, &[m1, m2]).unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("fully overwritten") && log[0].contains("m2"));
+    }
+
+    #[test]
+    fn lora_json_roundtrips_with_kind() {
+        let m = ModeFile {
+            name: "l".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::lora("a", 2, 16.0, vec![0.5; 4], vec![0.5; 6])],
+            fidelity: None,
+        };
+        let text = serde_json::to_string_pretty(&m).unwrap();
+        assert!(text.contains("\"lora\""));
+        let back: ModeFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(m, back);
+        assert_eq!(back.patches[0].kind, PatchKind::Lora);
     }
 }

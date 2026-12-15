@@ -7,7 +7,8 @@ I am to make WeightSmithy, integrated with a custom inference engine at first, a
 ## Status (phased build toward final shape)
 
 Rust-first workspace. `BaseWeights` covers safetensors + GGUF (candle dequantize-on-read).
-Granularity is per-neuron/element sparse overlays. Engine wraps existing runtimes.
+Modes are small files applied at load time: sparse per-neuron deltas, residual-stream
+directions, or LoRA factors — never full weight copies. Engine wraps existing runtimes.
 
 - [x] Milestone 1.1 — `stats`: per-layer dumps (`cargo run -p weightsmithy-cli -- stats data/tiny.safetensors`)
 - [x] Milestone 1.2 — prompt-diff machinery: `data/theme_example.json` + `diff-weights` on snapshots
@@ -24,19 +25,57 @@ Granularity is per-neuron/element sparse overlays. Engine wraps existing runtime
 - [x] Milestone 1.4 — GGUF loader: candle-backed dequantize-on-read (F32/F16/BF16, Q4/Q5/Q8 blocks, all K-quants); `stats`/`generate`/`bake-mode` verified at parity with safetensors (`data/tiny.gguf`)
 - [x] Live candle tracing: engine forward runs on candle CPU `matmul`; `trace_hidden()` is deterministic + prompt-sensitive (tested); `inspect` dumps the live trace
 - [x] Real-model candle hooks: `weightsmithy-trace` — real 2-layer decoder transformer (rmsnorm + masked MHA + MLP + residuals, LM head) with per-layer `resid_pre/attn_out/resid_mid/mlp_out/resid_post` hooks; last-token LAT readout; zero-ablation causality proof; `trace` + `trace-captures` CLI close the loop to `extract-direction`
-- [x] Phase A — RoPE + KV-cache: interleaved `rope_i` tables (hand-verified rotation test), per-layer `KvCache` stepwise decoding, greedy + temperature sampling with seed, `generate-trace` CLI; cache-equivalence test (stepwise ≡ masked full forward); sweep still triages (layer1 cosine 0.60 vs layer0 0.09)
+- [x] Phase A — RoPE + KV-cache + generation: interleaved `rope_i` tables (hand-verified), per-layer `KvCache` stepwise decoding, greedy + temperature + top-k sampling, per-step `StepTrace` hooks during generation; cache-equivalence test
+- [x] Phase B — real SmolLM2-135M: GQA + halves-RoPE + SwiGLU, HF/GGUF weight mapping with transpose-on-load, `tokenizers` BPE, `generate-real`/`perplexity` CLI; ppl 5.0 gate; live sweep layers 2-8 at cosine 0.89-0.92; bake→verify→generate loop with late-diverging mode
+- [x] Phase C — llama.cpp backend (`--features llama`): GGUF byte-patching (F32/F16 + materialized direction/LoRA), `LlamaEngine` behind `InferenceEngine`, 10/10 prefix-token parity vs candle on Q8_0, K-quant refusal boundary demoed both ways
+- [x] Mode v2, M1 — direction encoding: `kind: direction` stores the vector, materialized at load (`terse-dir.json`: 13 KB vs 1.5 MB sparse, same behavior)
+- [x] Mode v2, M2 — LoRA encoding: `kind: lora` rank-r factors, all linear layers (`terse-lora.json`: 48 KB pretty / 8.4 KB payload); sparse/direction/LoRA proven behavior-identical on the same edit
+- [x] Mode v2, M3 — llama materialization: direction/LoRA → f32/F16 GGUF bytes; same late divergence through llama.cpp as candle
+- [x] Mode v2, M4 — verify v2: `--max-bytes` file budget (default 100 MB), `fidelity` command (greedy agreement + ppl drift, `--attach`), `verify --require-fidelity` fails closed; thresholds calibrated on SmolLM2 (agreement 1.0 vs 0.125 blowup)
+- [x] Mode v2, M5 — this ladder section: concept docs, honest boundary, compat statement
+
+## Modes: what a mode file is (v2 ladder)
+
+A mode is a small JSON file applied to a frozen base model at load time. It never
+stores full weights — it stores the *generator* of the edit, at one of three rungs:
+
+| Rung | `kind` | Stores | Typical size | Covers |
+|---|---|---|---|---|
+| Surgical | `sparse-coo` | per-element indices + deltas | KBs | ROME-style edits, weight toggles |
+| Direction | `direction` | one vector + alpha + rule | ~13 KB | abliteration, baked steering (residual writers: `o_proj`, `down_proj`) |
+| Low-rank | `lora` | rank-r A/B factors | ~8 KB at r=1 | fine-tune-style edits on **any** linear layer (q/k/v/o, gate/up/down) |
+
+Direction patches materialize as the rank-1 projection `W' = (I − α·r·rᵀ)W` at load;
+LoRA patches as `W' = W + (α/r)·B·A`. Sparse patches apply directly. All three stack
+with last-wins semantics and identical conflict logging.
+
+**The honest boundary.** A mode can only be small when the edit has low-dimensional
+structure (a direction, a low-rank factor, a sparse set). An arbitrary full fine-tune
+that touches every parameter with full-rank changes has no such structure — expressing
+it *exactly* costs as much as the model itself. WeightSmithy does not pretend otherwise:
+the `--max-bytes` budget (default 100 MB) rejects such files loudly. What modes replace
+is not the 500 MB download — it is the *second, third, and tenth* 500 MB download for
+every variant (abliterated, terse, persona...), each of which today ships as a full
+checkpoint but is expressible as KBs of direction or LoRA factors over one shared base.
+
+**v1 → v2 compatibility.** v1 files (no `kind` field, `format_version: 1`) load unchanged:
+missing `kind` defaults to `sparse-coo`, and format versions 1 and 2 are both accepted.
+v2 writers emit `format_version: 2`. No existing fixture changed; `apply`/`verify` on v1
+files behave exactly as before (see repro below).
 
 ## Layout
 
-- `crates/weightsmithy-core` — `BaseWeights` trait, `WeightStats`, Mode v1 (`sparse-coo` + `zeroed`), `apply_stack`, `bake_projection_patch`
+## Layout
+
+- `crates/weightsmithy-core` — `BaseWeights` trait, `WeightStats`, Mode v1+v2 (`sparse-coo`, `direction`, `lora`), `materialize_deltas` shared by load + verify, `FidelityReport`
 - `crates/weightsmithy-loader-safetensors` — read-only F32/F16/BF16/F64 view
 - `crates/weightsmithy-loader-gguf` — candle `gguf_file` parse, streaming `sha256` base-id, all dtypes dequantized to f32
 - `crates/weightsmithy-analyze` — `stats_report`, `diff_snapshots`, `PromptSet`/`DiffReport`, `repe::{ContrastCapture, Direction, extract_direction}`
-- `crates/weightsmithy-modes` — JSON save/load, base-id verify, `verify` fluency budgets + `VerifyReport`
+- `crates/weightsmithy-modes` — JSON save/load, base-id verify, `verify`/`verify_file` fluency + byte budgets, `token_agreement`, fidelity plumbing
 - `crates/weightsmithy-engine` — `InferenceEngine` trait + `TinyWrappedEngine` (candle-traced forward, load-time patch, live activations, `switch_modes`, `trace_hidden`)
-- `crates/weightsmithy-trace` — real candle transformer (byte tokenizer, deterministic splitmix init, RoPE halves+interleaved, GQA, SwiGLU) + per-layer hooks + `build_capture`/`build_sweep`(+`_ids`) into `ContrastCapture` + `from_llama_map` HF/GGUF loader + `nll` + `generate_ids`
-- `crates/weightsmithy-llama` — `patch_gguf_bytes` (F32/F16 only) + `LlamaEngine` (temp-copy load, greedy/temp sampling, in-place `reload`, `InferenceEngine` impl with honest empty activations)
-- `crates/weightsmithy-cli` — `stats`, `diff-weights`, `apply`, `apply-stack`, `extract-direction`, `bake-mode`, `verify`, `generate`, `inspect`, `trace`, `trace-captures` (toy or `--model/--config/--tokenizer` real path), `generate-trace`, `generate-real` (`--backend candle|llama`, `--modes`), `perplexity` (+ `examples/gen_tiny.rs`, loader `examples/gen_tiny_gguf.rs` fixture generators)
+- `crates/weightsmithy-trace` — real candle transformer (byte tokenizer, deterministic splitmix init, RoPE halves+interleaved, GQA, SwiGLU, greedy/temp/**top-k** sampling) + per-layer hooks + per-step `StepTrace` records during generation + `build_capture`/`build_sweep`(+`_ids`) into `ContrastCapture` + `from_llama_map` HF/GGUF loader + `nll` + `generate_ids`
+- `crates/weightsmithy-llama` — `patch_gguf_bytes` (sparse + materialized direction/LoRA, F32/F16 only) + `LlamaEngine` (temp-copy load, greedy/temp sampling, in-place `reload`, `InferenceEngine` impl with honest empty activations)
+- `crates/weightsmithy-cli` — `stats`, `diff-weights`, `apply`, `apply-stack`, `extract-direction`, `bake-mode` (`--from-direction`/`--as-lora`), `verify` (`--max-bytes`, `--require-fidelity`), `fidelity` (`--attach`), `generate`, `inspect`, `trace`, `trace-captures` (toy or `--model/--config/--tokenizer` real path), `generate-trace` (`--temperature/--top-k`, per-step trace in output), `generate-real` (`--backend candle|llama`, `--modes`, `--top-k`), `perplexity` (+ `examples/gen_tiny.rs`, loader `examples/gen_tiny_gguf.rs` fixture generators)
 
 ## Reproduce the tiny-model proofs
 
@@ -80,13 +119,52 @@ cargo run -p weightsmithy-cli --example gen_tiny
 ```sh
 # dump per-layer hooks for one prompt (resid_pre/attn_out/resid_mid/mlp_out/resid_post + logits)
 ./target/debug/weightsmithy trace --prompt "hello leaves"
-# proper generation: RoPE + KV-cache, greedy (deterministic) or temperature
+# proper generation: RoPE + KV-cache, greedy / temperature / top-k; output carries per-step traces
 ./target/debug/weightsmithy generate-trace --prompt "hello leaves" --max-tokens 12
-./target/debug/weightsmithy generate-trace --prompt "hello leaves" --max-tokens 12 --temperature 0.7 --seed 7
+./target/debug/weightsmithy generate-trace --prompt "hello leaves" --max-tokens 12 --temperature 0.7 --seed 7 --top-k 40
 # build live captures from T+/T- pairs, per layer (sweep triage input)
 ./target/debug/weightsmithy trace-captures --concept terse --plus "terse leaves","terse rivers" --minus "verbose leaves","verbose rivers" --layer all --seed 42 data/live-caps.json
 # layer 1 separates (cosine ~0.60), layer 0 does not (~0.09) — bake from the winner
 ./target/debug/weightsmithy extract-direction data/live-caps.layer1.json --method top-pc data/live-dir.json
+```
+
+## Reproduce M4 (file-size budget + fidelity gate)
+
+```sh
+# byte budget: 13 KB direction file vs 100-byte budget fails with a file-level reason
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model.safetensors data/real-terse-dir.json --max-bytes 100
+# fidelity: greedy agreement + perplexity drift, base vs patched (defaults: agreement >= 0.5, ppl delta <= 10%)
+./target/debug/weightsmithy fidelity --model ... --config ... --tokenizer ... --mode data/real-terse-lora.json --prompts "Answer tersely: leaves.","The capital of France is" --max-tokens 16
+# attach the report, then verify fails closed without it and passes with it
+./target/debug/weightsmithy fidelity --model ... --config ... --tokenizer ... --mode data/real-terse-dir.json --prompts ... --max-tokens 16 --attach
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model.safetensors data/real-terse-dir.json --require-fidelity
+```
+
+## Reproduce Mode v1 vs v2 (direction-first storage)
+
+```sh
+# v2: store the 576-float direction itself (13 KB) instead of 43k sparse entries (1.5 MB)
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model.safetensors data/real-dir.layer5.json --tensor model.layers.5.mlp.down_proj.weight --alpha 1.0 --from-direction --name terse-dir data/real-terse-dir.json
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model.safetensors data/real-terse-dir.json
+# v2 LoRA rung: same edit as a rank-1 adapter (48 KB pretty / 8.4 KB payload = r·(in+out)·4) — works on every linear layer
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model.safetensors data/real-dir.layer5.json --tensor model.layers.5.mlp.down_proj.weight --alpha 1.0 --as-lora --name terse-lora data/real-terse-lora.json
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model.safetensors data/real-terse-lora.json
+# all three encodings diverge from base identically late ("Glucose is then used to make" vs base "...simple sugar that")
+./target/debug/weightsmithy generate-real --model ... --config ... --tokenizer ... --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-lora.json
+# v1 sparse files load and verify exactly as before (format_version 1 accepted)
+./target/debug/weightsmithy apply data/tiny.safetensors data/terse-poc.json
+```
+
+## Reproduce M3 (direction/LoRA through llama.cpp — needs --features llama build)
+
+```sh
+# bake both v2 encodings against the F16 GGUF (13 KB direction, 48 KB rank-1 LoRA)
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model-f16.gguf data/real-dir.layer5.json --tensor blk.5.ffn_down.weight --alpha 1.0 --from-direction --name terse-dir-f16 data/real-terse-dir-f16.json
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model-f16.gguf data/real-dir.layer5.json --tensor blk.5.ffn_down.weight --alpha 1.0 --as-lora --name terse-lora-f16 data/real-terse-lora-f16.json
+# base vs patched on llama.cpp: same late divergence as the candle path ("...used to make" vs "...simple sugar that")
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-dir-f16.json
+# K-quant boundary still holds: direction on Q8_0 refuses with a naming tensor+dtype error
 ```
 
 ## Reproduce Phase B (real SmolLM2-135M — needs downloads, gitignored)

@@ -300,12 +300,8 @@ mod tests {
             name: "flip".into(),
             base_sha256: base.base_id(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "layer1.bias".into(),
-                indices: vec![0, 1, 2],
-                deltas: vec![500.0, -500.0, 0.0],
-                zeroed: vec![],
-            }],
+            patches: vec![TensorPatch::sparse("layer1.bias", vec![0, 1, 2], vec![500.0, -500.0, 0.0], vec![])],
+            fidelity: None,
         };
         let mut patched = TinyWrappedEngine::load(&model, &[mode], 42).unwrap();
         let after = patched.generate("Explain photosynthesis tersely.", 4).unwrap();
@@ -322,12 +318,8 @@ mod tests {
             name: "m".into(),
             base_sha256: eng.base_id(),
             format_version: 1,
-            patches: vec![TensorPatch {
-                tensor: "layer1.bias".into(),
-                indices: vec![0],
-                deltas: vec![50.0],
-                zeroed: vec![],
-            }],
+            patches: vec![TensorPatch::sparse("layer1.bias", vec![0], vec![50.0], vec![])],
+            fidelity: None,
         };
         let log = eng.switch_modes(&[mode]).unwrap();
         let _ = log;

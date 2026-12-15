@@ -117,33 +117,43 @@ fn rand_vec(rng: &mut Rng, dev: &Device, n: usize, scale: f32) -> Result<Tensor>
 }
 
 /// Temperature sampling over a logits row. temp <= 0 means greedy.
-fn sample(logits: &[f32], temperature: f32, rng: &mut Rng) -> u32 {
+/// top_k > 0 keeps only the k highest-logit tokens before tempering.
+fn sample(logits: &[f32], temperature: f32, top_k: usize, rng: &mut Rng) -> u32 {
     if temperature <= 0.0 {
-        let mut best = 0;
-        for (i, x) in logits.iter().enumerate() {
-            if x > &logits[best] {
-                best = i;
-            }
-        }
-        return best as u32;
+        return argmax(logits);
     }
-    let max = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    // Restrict to top-k (by logit), preserving original indices.
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    let k = top_k.min(logits.len()).max(1);
+    order.sort_unstable_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    let kept = &order[..k];
+    let max = kept.iter().fold(f32::NEG_INFINITY, |a, &i| a.max(logits[i]));
     let mut sum = 0.0f64;
-    let mut probs = Vec::with_capacity(logits.len());
-    for &l in logits {
-        let p = (((l - max) / temperature) as f64).exp();
-        probs.push(p);
+    let mut probs = Vec::with_capacity(k);
+    for &i in kept {
+        let p = (((logits[i] - max) / temperature) as f64).exp();
+        probs.push((i, p));
         sum += p;
     }
     let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * sum;
     let mut acc = 0.0;
-    for (i, p) in probs.iter().enumerate() {
+    for (i, p) in probs {
         acc += p;
         if u < acc {
             return i as u32;
         }
     }
-    (logits.len() - 1) as u32
+    kept[k - 1] as u32
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, x) in logits.iter().enumerate() {
+        if x > &logits[best] {
+            best = i;
+        }
+    }
+    best as u32
 }
 /// Standard RoPE tables, interleaved-pair convention (matches
 /// `candle_nn::rotary_emb::rope_i`: pair (x[2i], x[2i+1]) rotates by
@@ -471,11 +481,12 @@ impl TinyTransformer {
         prompt: &str,
         max_tokens: usize,
         temperature: f32,
+        top_k: usize,
         seed: u64,
         eos: Option<u32>,
     ) -> Result<GenOutput> {
         let ids = self.tokenize(prompt);
-        let mut out = self.generate_ids(&ids, max_tokens, temperature, seed, eos)?;
+        let mut out = self.generate_ids(&ids, max_tokens, temperature, top_k, seed, eos)?;
         let bytes: Vec<u8> = out.tokens.iter().map(|&b| b as u8).collect();
         out.text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(out)
@@ -483,11 +494,14 @@ impl TinyTransformer {
 
     /// Autoregressive generation from token ids (works with any tokenizer).
     /// Returns prompt + generated ids; `text` is left empty for the caller to decode.
+    /// `top_k` truncates sampling to the k best tokens (<=0 disables); `temperature`
+    /// <= 0 is greedy. Every forward step's hooks are recorded in order.
     pub fn generate_ids(
         &self,
         prompt_ids: &[u32],
         max_tokens: usize,
         temperature: f32,
+        top_k: usize,
         seed: u64,
         eos: Option<u32>,
     ) -> Result<GenOutput> {
@@ -498,12 +512,13 @@ impl TinyTransformer {
         let sin_t = Tensor::from_vec(sin_all, (self.cfg.max_seq, hd / 2), &self.dev)?;
         let mut caches: Vec<KvCache> =
             (0..self.cfg.layers).map(|_| KvCache::new(1, self.cfg.max_seq)).collect();
+        let mut trace = Vec::new();
         // Prefill through the cache (same code path as decoding).
         let mut last: Vec<f32> = vec![0.0; self.cfg.vocab];
         for pos in 0..ids.len() {
             let idt = Tensor::from_vec(vec![ids[pos]], 1, &self.dev)?;
             let x = self.tok_emb.index_select(&idt, 0)?.to_dtype(DType::F32)?;
-            let (row, _) = self.step(
+            let (row, recs) = self.step(
                 &x,
                 &cos_t.narrow(0, pos, 1)?,
                 &sin_t.narrow(0, pos, 1)?,
@@ -511,6 +526,12 @@ impl TinyTransformer {
                 None,
                 None,
             )?;
+            trace.push(StepTrace {
+                pos,
+                token: ids[pos],
+                layers: recs,
+                logits: Mat { shape: vec![self.cfg.vocab], data: row.clone() },
+            });
             last = row;
         }
         let mut rng = Rng(seed);
@@ -519,7 +540,7 @@ impl TinyTransformer {
             if ids.len() >= self.cfg.max_seq {
                 break;
             }
-            let tok = sample(&last, temperature, &mut rng);
+            let tok = sample(&last, temperature, top_k, &mut rng);
             ids.push(tok);
             gen += 1;
             if eos == Some(tok) {
@@ -528,7 +549,7 @@ impl TinyTransformer {
             let pos = ids.len() - 1;
             let idt = Tensor::from_vec(vec![tok], 1, &self.dev)?;
             let x = self.tok_emb.index_select(&idt, 0)?.to_dtype(DType::F32)?;
-            let (row, _) = self.step(
+            let (row, recs) = self.step(
                 &x,
                 &cos_t.narrow(0, pos, 1)?,
                 &sin_t.narrow(0, pos, 1)?,
@@ -536,9 +557,15 @@ impl TinyTransformer {
                 None,
                 None,
             )?;
+            trace.push(StepTrace {
+                pos,
+                token: tok,
+                layers: recs,
+                logits: Mat { shape: vec![self.cfg.vocab], data: row.clone() },
+            });
             last = row;
         }
-        Ok(GenOutput { text: String::new(), tokens: ids, steps: gen })
+        Ok(GenOutput { text: String::new(), tokens: ids, steps: gen, trace })
     }
 
     /// Load Llama-family weights from a name -> (shape, flat f32) map.
@@ -743,6 +770,18 @@ pub struct GenOutput {
     pub text: String,
     pub tokens: Vec<u32>,
     pub steps: usize,
+    /// Per-step hooks in order (prefill steps first, then decoded steps).
+    pub trace: Vec<StepTrace>,
+}
+
+/// One decoded/prefill step's hooks: per-layer records plus the logits row
+/// that the next token was sampled from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StepTrace {
+    pub pos: usize,
+    pub token: u32,
+    pub layers: Vec<LayerTrace>,
+    pub logits: Mat,
 }
 
 /// Build one `ContrastCapture` for a single layer stream from live traces.
@@ -995,7 +1034,7 @@ mod tests {
         let v = 256;
         let full_last = &full.logits.data[(t - 1) * v..];
         // Reproduce prefill stepwise via generate with max_tokens 0.
-        let gen = m.generate("hello leaves", 0, 0.0, 7, None).unwrap();
+        let gen = m.generate("hello leaves", 0, 0.0, 0, 7, None).unwrap();
         assert_eq!(gen.steps, 0);
         assert_eq!(gen.tokens.len(), t);
         // Now one greedy step from each path must agree: compare generate's
@@ -1006,21 +1045,45 @@ mod tests {
                 best = i;
             }
         }
-        let gen1 = m.generate("hello leaves", 1, 0.0, 7, None).unwrap();
+        let gen1 = m.generate("hello leaves", 1, 0.0, 0, 7, None).unwrap();
         assert_eq!(gen1.tokens[t], best as u32);
     }
 
     #[test]
     fn generate_is_deterministic_and_stops() {
         let m = tiny();
-        let a = m.generate("abc", 8, 0.0, 99, None).unwrap();
-        let b = m.generate("abc", 8, 0.0, 99, None).unwrap();
+        let a = m.generate("abc", 8, 0.0, 0, 99, None).unwrap();
+        let b = m.generate("abc", 8, 0.0, 0, 99, None).unwrap();
         assert_eq!(a, b);
         assert!(a.steps <= 8);
         // EOS stop: feed a byte we force as EOS after 1 step is enough to check plumbing.
         let eos_tok = a.tokens[3];
-        let c = m.generate("abc", 8, 0.0, 99, Some(eos_tok)).unwrap();
+        let c = m.generate("abc", 8, 0.0, 0, 99, Some(eos_tok)).unwrap();
         assert!(c.steps <= a.steps);
+    }
+
+    #[test]
+    fn top_k_one_equals_greedy() {
+        let m = tiny();
+        let g = m.generate("hello leaves", 4, 0.0, 0, 7, None).unwrap();
+        let k = m.generate("hello leaves", 4, 1.0, 1, 7, None).unwrap();
+        assert_eq!(g.tokens, k.tokens);
+    }
+
+    #[test]
+    fn per_step_trace_covers_every_position() {
+        let m = tiny();
+        // "ab" -> 2 prompt tokens + up to 3 decoded = 5 traced steps.
+        let out = m.generate("ab", 3, 0.0, 0, 11, None).unwrap();
+        assert_eq!(out.trace.len(), out.tokens.len());
+        for (i, st) in out.trace.iter().enumerate() {
+            assert_eq!(st.pos, i);
+            assert_eq!(st.token, out.tokens[i]);
+            assert_eq!(st.layers.len(), 2);
+            assert_eq!(st.logits.shape, vec![256]);
+            assert_eq!(st.logits.data.len(), 256);
+            assert!(st.layers.iter().all(|l| l.resid_post.data.iter().all(|v| v.is_finite())));
+        }
     }
 
     #[test]

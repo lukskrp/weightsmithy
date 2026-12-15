@@ -48,7 +48,7 @@ enum Cmd {
         method: String,
         out: PathBuf,
     },
-    /// Bake a direction into a sparse Mode patch via rank-1 projection (Phase 2).
+    /// Bake a direction into a Mode patch (Phase 2 sparsifies; M1 stores it directly).
     BakeMode {
         model: PathBuf,
         direction: PathBuf,
@@ -59,11 +59,18 @@ enum Cmd {
         alpha: f32,
         #[arg(long, default_value_t = 1e-6)]
         threshold: f32,
+        /// Store the direction itself (v2) instead of sparsifying it.
+        #[arg(long, default_value_t = false)]
+        from_direction: bool,
+        /// Store a rank-1 LoRA factorization of the projection (v2, works on
+        /// every linear layer). Exclusive with --from-direction.
+        #[arg(long, default_value_t = false)]
+        as_lora: bool,
         #[arg(long)]
         name: String,
         out: PathBuf,
     },
-    /// Verify a mode: base binding + bounds + fluency budgets (Phase 2 gate).
+    /// Verify a mode: base binding + bounds + fluency budgets (Phase 2 gate, M4 file gate).
     Verify {
         model: PathBuf,
         mode: PathBuf,
@@ -73,6 +80,41 @@ enum Cmd {
         max_abs_delta: f32,
         #[arg(long, default_value_t = 0.5)]
         max_norm_drift: f32,
+        /// Max mode file size in bytes (the colleague-test budget). Default 100 MB.
+        #[arg(long, default_value_t = 100_000_000)]
+        max_bytes: u64,
+        /// Fail closed unless the mode file carries a fidelity report (see `fidelity --attach`).
+        #[arg(long, default_value_t = false)]
+        require_fidelity: bool,
+    },
+    /// Measure a mode's behavior preservation: greedy agreement + perplexity drift (M4).
+    Fidelity {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        tokenizer: PathBuf,
+        #[arg(long)]
+        mode: PathBuf,
+        /// Comma-separated eval prompts.
+        #[arg(long, value_delimiter = ',')]
+        prompts: Vec<String>,
+        #[arg(long, default_value = "Photosynthesis is the process by which green plants convert sunlight, water, and carbon dioxide into oxygen and glucose.")]
+        calibration: String,
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Max allowed (patched-base)/base perplexity fraction.
+        #[arg(long, default_value_t = 0.10)]
+        max_ppl_delta_frac: f32,
+        /// Min allowed mean greedy-agreement.
+        #[arg(long, default_value_t = 0.5)]
+        min_agreement: f32,
+        /// Write the report into the mode file (enables `verify --require-fidelity`).
+        #[arg(long, default_value_t = false)]
+        attach: bool,
     },
     /// Generate with modes applied at load (Phase 3 wrapped engine proof).
     Generate {
@@ -136,6 +178,8 @@ enum Cmd {
         max_tokens: usize,
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -159,6 +203,8 @@ enum Cmd {
         max_tokens: usize,
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -342,7 +388,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::BakeMode { model, direction, tensor, alpha, threshold, name, out } => {
+        Cmd::BakeMode { model, direction, tensor, alpha, threshold, from_direction, as_lora, name, out } => {
             let w = open_any(&model)?;
             let text = std::fs::read_to_string(&direction)
                 .with_context(|| format!("reading {}", direction.display()))?;
@@ -350,35 +396,164 @@ fn main() -> Result<()> {
                 serde_json::from_str(&text).context("parsing direction JSON")?;
             let (shape, base) = w.get_f32(&tensor)
                 .with_context(|| format!("tensor '{tensor}' not in base"))?;
-            let patch = weightsmithy_core::bake_projection_patch(
-                &tensor, &shape, &base, &dir.vector, alpha, threshold,
-            )?;
-            let touched = patch.indices.len();
+            // Direction dim must match the output rows for both encodings.
+            if dir.vector.len() != shape.first().copied().unwrap_or(0) {
+                anyhow::bail!(
+                    "direction dim {} != out rows {} for tensor '{tensor}' (shape {shape:?}); direction patches target residual-writing matrices",
+                    dir.vector.len(),
+                    shape.first().copied().unwrap_or(0)
+                );
+            }
             let mut mode = weightsmithy_core::ModeFile::new(&name, &w.base_id());
-            mode.patches.push(patch);
-            weightsmithy_modes::save(&mode, &out)?;
-            println!(
-                "baked mode '{name}' from {} (alpha={alpha} threshold={threshold}) -> {} ({touched} sparse entries)",
-                direction.display(),
-                out.display()
-            );
+            if from_direction && as_lora {
+                anyhow::bail!("--from-direction and --as-lora are exclusive (pick one encoding)");
+            }
+            if from_direction {
+                let prov = weightsmithy_core::DirectionProvenance {
+                    concept: dir.concept.clone(),
+                    method: dir.method.clone(),
+                    mean_cosine: dir.mean_cosine,
+                    activation_key: dir.activation_key.clone(),
+                    seed: dir.seed,
+                };
+                mode.patches.push(weightsmithy_core::TensorPatch::direction(
+                    &tensor,
+                    dir.vector.clone(),
+                    alpha,
+                    Some(prov),
+                ));
+                weightsmithy_modes::save(&mode, &out)?;
+                let bytes = std::fs::metadata(&out)?.len();
+                println!(
+                    "baked mode '{name}' as direction (alpha={alpha}, dim={}) -> {} ({bytes} bytes)",
+                    dir.vector.len(),
+                    out.display()
+                );
+            } else if as_lora {
+                let (a_row, b_col) =
+                    weightsmithy_core::lora_from_projection(&base, &dir.vector, 1.0);
+                let prov = weightsmithy_core::DirectionProvenance {
+                    concept: format!("{} (rank-1 lora)", dir.concept),
+                    method: dir.method.clone(),
+                    mean_cosine: dir.mean_cosine,
+                    activation_key: dir.activation_key.clone(),
+                    seed: dir.seed,
+                };
+                let mut patch = weightsmithy_core::TensorPatch::lora(
+                    &tensor, 1, alpha, a_row, b_col,
+                );
+                patch.provenance = Some(prov);
+                mode.patches.push(patch);
+                weightsmithy_modes::save(&mode, &out)?;
+                let bytes = std::fs::metadata(&out)?.len();
+                println!(
+                    "baked mode '{name}' as rank-1 lora (alpha={alpha}) -> {} ({bytes} bytes)",
+                    out.display()
+                );
+            } else {
+                let patch = weightsmithy_core::bake_projection_patch(
+                    &tensor, &shape, &base, &dir.vector, alpha, threshold,
+                )?;
+                let touched = patch.indices.len();
+                mode.patches.push(patch);
+                weightsmithy_modes::save(&mode, &out)?;
+                println!(
+                    "baked mode '{name}' from {} (alpha={alpha} threshold={threshold}) -> {} ({touched} sparse entries)",
+                    direction.display(),
+                    out.display()
+                );
+            }
             Ok(())
         }
-        Cmd::Verify { model, mode, max_touched_fraction, max_abs_delta, max_norm_drift } => {
+        Cmd::Verify { model, mode, max_touched_fraction, max_abs_delta, max_norm_drift, max_bytes, require_fidelity } => {
             let w = open_any(&model)?;
-            let m = weightsmithy_modes::load(&mode)?;
             let base = load_base_map(w.as_ref())?;
             let budgets = weightsmithy_modes::VerifyBudgets {
                 max_touched_fraction,
                 max_abs_delta,
                 max_norm_drift,
+                max_bytes: Some(max_bytes),
             };
-            let rep = weightsmithy_modes::verify(&m, &w.base_id(), &base, &budgets)?;
+            let rep = weightsmithy_modes::verify_file(&mode, &w.base_id(), &base, &budgets)?;
+            if require_fidelity {
+                let m = weightsmithy_modes::load(&mode)?;
+                if m.fidelity.is_none() {
+                    anyhow::bail!(
+                        "verify FAILED for mode '{}': --require-fidelity set but the mode file carries no fidelity report (see `fidelity --attach`)",
+                        m.name
+                    );
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&rep)?);
             if !rep.passed {
-                anyhow::bail!("verify FAILED for mode '{}'", m.name);
+                anyhow::bail!("verify FAILED for mode '{}'", rep.mode);
             }
-            println!("verify PASSED for mode '{}'", m.name);
+            println!("verify PASSED for mode '{}'", rep.mode);
+            Ok(())
+        }
+        Cmd::Fidelity { model, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach } => {
+            anyhow::ensure!(!prompts.is_empty(), "need at least one --prompts entry");
+            let (weights, tc, tok) = load_real_parts(&model, &config, &tokenizer)?;
+            let m = weightsmithy_modes::load(&mode)?;
+            let w_any = open_any(&model)?;
+            weightsmithy_modes::verify_base(&m, &w_any.base_id())?;
+            let base_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&weights, tc)?;
+            let mut flat: HashMap<String, Vec<f32>> =
+                weights.iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect();
+            let conflicts = weightsmithy_core::apply_stack(&mut flat, &[m.clone()])?;
+            let _ = conflicts;
+            let shapes: HashMap<String, Vec<usize>> =
+                weights.iter().map(|(k, (s, _))| (k.clone(), s.clone())).collect();
+            let patched_map: HashMap<String, (Vec<usize>, Vec<f32>)> = flat
+                .into_iter()
+                .map(|(k, v)| {
+                    let s = shapes.get(&k).cloned().unwrap_or_default();
+                    (k, (s, v))
+                })
+                .collect();
+            let patched_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&patched_map, tc)?;
+            let enc = |s: &str| -> Result<Vec<u32>> {
+                Ok(tok.encode(s, true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec())
+            };
+            let mut agreements = Vec::new();
+            for p in &prompts {
+                let ids = enc(p)?;
+                let a = base_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None)?;
+                let b = patched_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None)?;
+                let ga = &a.tokens[ids.len().min(a.tokens.len())..];
+                let gb = &b.tokens[ids.len().min(b.tokens.len())..];
+                agreements.push(weightsmithy_modes::token_agreement(ga, gb));
+            }
+            let agreement = agreements.iter().sum::<f32>() / agreements.len().max(1) as f32;
+            let cal_ids = enc(&calibration)?;
+            let (nll_b, n_b) = base_eng.nll(&cal_ids)?;
+            let (nll_p, _) = patched_eng.nll(&cal_ids)?;
+            let _ = n_b;
+            // NOTE: nll() returns total NLL over (len-1) predicted tokens.
+            let base_ppl = ((nll_b / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
+            let patched_ppl = ((nll_p / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
+            let ppl_delta_frac = (patched_ppl - base_ppl) / base_ppl.max(1e-9);
+            let passed = agreement >= min_agreement && ppl_delta_frac <= max_ppl_delta_frac;
+            let report = weightsmithy_core::FidelityReport {
+                prompts: prompts.len(),
+                agreement,
+                base_ppl,
+                patched_ppl,
+                ppl_delta_frac,
+                seed,
+                passed,
+            };
+            if attach {
+                let mut m2 = weightsmithy_modes::load(&mode)?;
+                m2.fidelity = Some(report.clone());
+                weightsmithy_modes::save(&m2, &mode)?;
+                println!("attached fidelity report to {}", mode.display());
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !passed {
+                anyhow::bail!("fidelity FAILED for mode '{}'", m.name);
+            }
+            println!("fidelity PASSED for mode '{}'", m.name);
             Ok(())
         }
         Cmd::Generate { model, prompt, modes, max_tokens, seed } => {
@@ -466,14 +641,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::GenerateTrace { prompt, max_tokens, temperature, seed } => {
+        Cmd::GenerateTrace { prompt, max_tokens, temperature, top_k, seed } => {
             use weightsmithy_trace::{TinyTransformer, TraceConfig};
             let m = TinyTransformer::new(TraceConfig { seed, ..Default::default() })?;
-            let out = m.generate(&prompt, max_tokens, temperature, seed, None)?;
+            let out = m.generate(&prompt, max_tokens, temperature, top_k, seed, None)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
-        Cmd::GenerateReal { model, config, tokenizer, prompt, modes, backend, max_tokens, temperature, seed } => {
+        Cmd::GenerateReal { model, config, tokenizer, prompt, modes, backend, max_tokens, temperature, top_k, seed } => {
             if backend == "llama" {
                 #[cfg(feature = "llama")]
                 {
@@ -518,7 +693,7 @@ fn main() -> Result<()> {
             let m = weightsmithy_trace::TinyTransformer::from_llama_map(&patched, tc)?;
             let enc = tok.encode(prompt.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?;
             let ids: Vec<u32> = enc.get_ids().to_vec();
-            let out = m.generate_ids(&ids, max_tokens, temperature, seed, None)?;
+            let out = m.generate_ids(&ids, max_tokens, temperature, top_k, seed, None)?;
             let text = tok.decode(&out.tokens[ids.len()..], true).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "prompt": prompt,

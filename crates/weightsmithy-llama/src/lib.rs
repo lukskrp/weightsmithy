@@ -1,11 +1,12 @@
 //! llama.cpp backend (Phase C).
 //!
 //! Design decision (C2): modes are f32 sparse deltas, but llama.cpp runs
-//! quantized weights. This backend patches GGUF **file bytes** of F32
-//! (exact) and F16 (half roundtrip) tensors in a temp copy, then loads the
-//! copy. Quantized tensors are refused loudly — that is the documented
-//! K-quant boundary (future: dequant→patch→requant behind the verify
-//! norm-drift gate, or a runtime-steering fallback).
+//! quantized weights. This backend patches GGUF **file bytes** in a temp
+//! copy, then loads the copy. Sparse patches apply directly; direction/LoRA
+//! patches materialize against the dequantized tensor first (M3), then apply
+//! the same way. Only F32 (exact) and F16 (half roundtrip) tensors are
+//! supported — quantized tensors are refused loudly (the documented K-quant
+//! boundary).
 //!
 //! The base file is opened read-only; every write lands in `%TEMP%`.
 //! The temp copy is deleted on `Drop`. Introspection (`activations()`)
@@ -46,8 +47,11 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// Apply sparse patches to a GGUF file's bytes, writing a full patched copy.
-/// Only F32 (exact) and F16 (half roundtrip) tensors are supported.
+/// Apply sparse **or dense-generator** patches to a GGUF file's bytes, writing
+/// a full patched copy. Sparse deltas apply directly. Direction/LoRA patches
+/// materialize against the dequantized tensor, then apply the same way.
+/// Only F32 (exact) and F16 (half roundtrip) tensors are supported — anything
+/// else hits the documented K-quant boundary.
 pub fn patch_gguf_bytes(
     model: &Path,
     patches: &[TensorPatch],
@@ -66,6 +70,33 @@ pub fn patch_gguf_bytes(
         let numel = info.shape.elem_count();
         p.validate(numel)?;
         let base = content.tensor_data_offset as usize + info.offset as usize;
+        // Materialize dense generators to sparse form first.
+        let owned: TensorPatch;
+        let p = match p.kind {
+            weightsmithy_core::PatchKind::Sparse => p,
+            weightsmithy_core::PatchKind::Direction | weightsmithy_core::PatchKind::Lora => {
+                match info.ggml_dtype {
+                    GgmlDType::F32 | GgmlDType::F16 => {}
+                    other => anyhow::bail!(
+                        "tensor '{}' is {other:?}: direction/LoRA materialization needs an F32/F16 tensor (K-quant boundary, see module docs)",
+                        p.tensor
+                    ),
+                }
+                let base_f32 = dequant_tensor(&content, &patched, &p.tensor)?;
+                let dense =
+                    weightsmithy_core::materialize_deltas(&base_f32, p, "<llama-materialize>")?;
+                let mut indices = Vec::new();
+                let mut deltas = Vec::new();
+                for (i, &d) in dense.iter().enumerate() {
+                    if d != 0.0 {
+                        indices.push(i as u64);
+                        deltas.push(d);
+                    }
+                }
+                owned = TensorPatch::sparse(&p.tensor, indices, deltas, Vec::new());
+                &owned
+            }
+        };
         match info.ggml_dtype {
             GgmlDType::F32 => {
                 for (&idx, &delta) in p.indices.iter().zip(p.deltas.iter()) {
@@ -106,6 +137,24 @@ pub fn patch_gguf_bytes(
     }
     std::fs::write(out, &patched).with_context(|| format!("writing {}", out.display()))?;
     Ok(report)
+}
+
+/// Dequantize one GGUF tensor from raw file bytes to f32 (F32/F16 only).
+fn dequant_tensor(content: &Content, bytes: &[u8], name: &str) -> Result<Vec<f32>> {
+    use candle_core::Device;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let qt = content
+        .tensor(&mut cursor, name, &Device::Cpu)
+        .with_context(|| format!("reading tensor '{name}'"))?;
+    let t = qt
+        .dequantize(&Device::Cpu)
+        .context("dequantizing tensor")?
+        .to_dtype(candle_core::DType::F32)
+        .context("casting to f32")?;
+    t.flatten_all()
+        .context("flattening tensor")?
+        .to_vec1::<f32>()
+        .context("reading f32 data")
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +439,7 @@ mod tests {
         let out = dir.join("patched.gguf");
         let rep = patch_gguf_bytes(
             &src,
-            &[TensorPatch { tensor: "w".into(), indices: vec![1], deltas: vec![10.0], zeroed: vec![3] }],
+            &[TensorPatch::sparse("w", vec![1], vec![10.0], vec![3])],
             &out,
         )
         .unwrap();
@@ -417,7 +466,7 @@ mod tests {
         let out = dir.join("q8-patched.gguf");
         let err = patch_gguf_bytes(
             &src,
-            &[TensorPatch { tensor: "q".into(), indices: vec![0], deltas: vec![1.0], zeroed: vec![] }],
+            &[TensorPatch::sparse("q", vec![0], vec![1.0], vec![])],
             &out,
         )
         .unwrap_err();
@@ -442,5 +491,70 @@ mod tests {
             .unwrap()
             .to_vec1::<f32>()
             .unwrap()
+    }
+
+    #[test]
+    fn direction_materializes_on_f32() {
+        use weightsmithy_core::TensorPatch;
+        let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tiny-dir-src.gguf");
+        tiny_f32_gguf(&src);
+        let out = dir.join("tiny-dir.gguf");
+        // W = [[1,2],[3,4]] row-major, r = [1,0] -> r^T W = [1,2],
+        // delta row0 = [-1,-2], row1 = 0 -> [0,0,3,4].
+        let rep = patch_gguf_bytes(
+            &src,
+            &[TensorPatch::direction("w", vec![1.0, 0.0], 1.0, None)],
+            &out,
+        )
+        .unwrap();
+        assert_eq!(rep[0].touched, 2);
+        assert_eq!(weightsmithy_loader_gguf_stub(&out), vec![0.0, 0.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn lora_materializes_on_f32() {
+        use weightsmithy_core::TensorPatch;
+        let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tiny-lora-src.gguf");
+        tiny_f32_gguf(&src);
+        let out = dir.join("tiny-lora.gguf");
+        // W = [[1,2],[3,4]], B=[[1],[0]], A=[[2,3]], alpha 2
+        // -> delta = 2*B@A = [[4,6],[0,0]] -> [5,8,3,4].
+        let rep = patch_gguf_bytes(
+            &src,
+            &[TensorPatch::lora("w", 1, 2.0, vec![2.0, 3.0], vec![1.0, 0.0])],
+            &out,
+        )
+        .unwrap();
+        assert_eq!(rep[0].touched, 2);
+        assert_eq!(weightsmithy_loader_gguf_stub(&out), vec![5.0, 8.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn direction_on_quant_is_refused() {
+        use weightsmithy_core::TensorPatch;
+        let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("q8.gguf");
+        {
+            use candle_core::quantized::gguf_file::{self, Value};
+            let dev = Device::Cpu;
+            let q = Tensor::from_vec((0..32).map(|i| i as f32).collect::<Vec<_>>(), 32, &dev).unwrap();
+            let qq = QTensor::quantize(&q, GgmlDType::Q8_0).unwrap();
+            let mut f = std::fs::File::create(&src).unwrap();
+            let arch = Value::String("ws-test".to_string());
+            gguf_file::write(&mut f, &[("general.architecture", &arch)], &[("q", &qq)]).unwrap();
+        }
+        let out = dir.join("q8-dir.gguf");
+        let err = patch_gguf_bytes(
+            &src,
+            &[TensorPatch::direction("q", vec![1.0; 32], 1.0, None)],
+            &out,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("K-quant"), "{err}");
     }
 }

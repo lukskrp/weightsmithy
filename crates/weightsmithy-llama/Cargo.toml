@@ -1,0 +1,18 @@
+[package]
+name = "weightsmithy-llama"
+version = "0.1.0"
+edition = "2021"
+description = "WeightSmithy llama.cpp backend: GGUF byte-patching (F32/F16) + wrapped quantized inference."
+
+[dependencies]
+weightsmithy-core = { path = "../weightsmithy-core" }
+weightsmithy-engine = { path = "../weightsmithy-engine" }
+weightsmithy-modes = { path = "../weightsmithy-modes" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+candle-core = "0.11"
+half = "2"
+hex = "0.4"
+sha2 = "0.10"
+llama-cpp-2 = "0.1.161"

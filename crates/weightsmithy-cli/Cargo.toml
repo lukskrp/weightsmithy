@@ -15,7 +15,17 @@ weightsmithy-analyze = { path = "../weightsmithy-analyze" }
 weightsmithy-modes = { path = "../weightsmithy-modes" }
 weightsmithy-engine = { path = "../weightsmithy-engine" }
 weightsmithy-trace = { path = "../weightsmithy-trace" }
+tokenizers = "0.22"
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 safetensors = "0.4"
 clap = { version = "4", features = ["derive"] }
+
+[dependencies.weightsmithy-llama]
+path = "../weightsmithy-llama"
+version = "0.1.0"
+optional = true
+
+[features]
+default = []
+llama = ["dep:weightsmithy-llama"]

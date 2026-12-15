@@ -25,16 +25,83 @@ pub struct TraceConfig {
     pub vocab: usize,
     pub dim: usize,
     pub heads: usize,
+    pub kv_heads: usize,
     pub layers: usize,
     pub ff: usize,
     pub max_seq: usize,
     pub seed: u64,
     pub rope_theta: f64,
+    /// true = adjacent-pair (`rope_i`, Llama-interleaved); false = halves (`rope`, NeoX).
+    /// SmolLM2 sets `rope_interleaved: false`.
+    pub rope_interleaved: bool,
+    /// If true, lm_head shares the token embedding (no separate head matrix).
+    pub tie_embeddings: bool,
 }
 
 impl Default for TraceConfig {
     fn default() -> Self {
-        Self { vocab: 256, dim: 16, heads: 4, layers: 2, ff: 32, max_seq: 64, seed: 0x5EED42, rope_theta: 10000.0 }
+        Self { vocab: 256, dim: 16, heads: 4, kv_heads: 4, layers: 2, ff: 32, max_seq: 64, seed: 0x5EED42, rope_theta: 10000.0, rope_interleaved: true, tie_embeddings: false }
+    }
+}
+
+impl TraceConfig {
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(self.dim % self.heads == 0, "dim must split across heads");
+        anyhow::ensure!(
+            self.heads % self.kv_heads == 0,
+            "heads ({}) must be a multiple of kv_heads ({})",
+            self.heads,
+            self.kv_heads
+        );
+        Ok(())
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.dim / self.heads
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Subset of HF Llama `config.json` needed to build a `TraceConfig`
+/// and verify weight shapes on load.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LlamaHfConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_hidden_layers: usize,
+    pub num_key_value_heads: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    pub vocab_size: usize,
+    #[serde(default = "default_true")]
+    pub rope_interleaved: bool,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+}
+
+impl LlamaHfConfig {
+    pub fn from_json(text: &str) -> Result<Self> {
+        serde_json::from_str(text).map_err(anyhow::Error::from)
+    }
+
+    pub fn to_trace_config(&self, max_seq: usize) -> TraceConfig {
+        TraceConfig {
+            vocab: self.vocab_size,
+            dim: self.hidden_size,
+            heads: self.num_attention_heads,
+            kv_heads: self.num_key_value_heads,
+            layers: self.num_hidden_layers,
+            ff: self.intermediate_size,
+            max_seq,
+            seed: 0,
+            rope_theta: self.rope_theta,
+            rope_interleaved: self.rope_interleaved,
+            tie_embeddings: self.tie_word_embeddings,
+        }
     }
 }
 
@@ -98,11 +165,37 @@ pub fn rope_tables(max_seq: usize, head_dim: usize, theta: f64) -> (Vec<f32>, Ve
 }
 
 /// Apply RoPE to (h, t, hd) q/k with (t, hd/2) tables via a batch dim.
-/// Uses the interleaved (`rope_i`, Llama-style) convention matching `rope_tables`.
-fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+/// `interleaved` selects the pair convention (see `TraceConfig::rope_interleaved`).
+fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor, interleaved: bool) -> Result<Tensor> {
     let x4 = x.unsqueeze(0)?.contiguous()?;
-    let y4 = rotary_emb::rope_i(&x4, cos, sin)?;
+    let y4 = if interleaved {
+        rotary_emb::rope_i(&x4, cos, sin)?
+    } else {
+        rotary_emb::rope(&x4, cos, sin)?
+    };
     Ok(y4.squeeze(0)?)
+}
+
+/// Repeat each kv head `n_rep` times for grouped-query attention.
+/// (h_kv, t, hd) -> (h_kv * n_rep, t, hd), heads interleaved in order.
+fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
+    if n_rep == 1 {
+        return Ok(x.clone());
+    }
+    let (hk, t, hd) = x.dims3()?;
+    let y = x.unsqueeze(1)?.broadcast_as((hk, n_rep, t, hd))?.reshape((hk * n_rep, t, hd))?;
+    Ok(y.contiguous()?)
+}
+
+/// Row-major transpose of a flat (rows, cols) matrix.
+fn transpose_flat(w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; w.len()];
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = w[r * cols + c];
+        }
+    }
+    out
 }
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -131,6 +224,7 @@ struct LayerWeights {
     wk: Tensor,
     wv: Tensor,
     wo: Tensor,
+    wg: Tensor,
     wu: Tensor,
     wd: Tensor,
     rms1: Tensor,
@@ -148,17 +242,19 @@ pub struct TinyTransformer {
 
 impl TinyTransformer {
     pub fn new(cfg: TraceConfig) -> Result<Self> {
-        anyhow::ensure!(cfg.dim % cfg.heads == 0, "dim must split across heads");
+        cfg.validate()?;
         let dev = Device::Cpu;
         let mut rng = Rng(cfg.seed);
+        let hd = cfg.dim / cfg.heads;
         let tok_emb = rand_mat(&mut rng, &dev, cfg.vocab, cfg.dim, 0.08)?;
         let mut layers = Vec::new();
         for _ in 0..cfg.layers {
             layers.push(LayerWeights {
-                wq: rand_mat(&mut rng, &dev, cfg.dim, cfg.dim, 0.08)?,
-                wk: rand_mat(&mut rng, &dev, cfg.dim, cfg.dim, 0.08)?,
-                wv: rand_mat(&mut rng, &dev, cfg.dim, cfg.dim, 0.08)?,
-                wo: rand_mat(&mut rng, &dev, cfg.dim, cfg.dim, 0.08)?,
+                wq: rand_mat(&mut rng, &dev, cfg.dim, cfg.heads * hd, 0.08)?,
+                wk: rand_mat(&mut rng, &dev, cfg.dim, cfg.kv_heads * hd, 0.08)?,
+                wv: rand_mat(&mut rng, &dev, cfg.dim, cfg.kv_heads * hd, 0.08)?,
+                wo: rand_mat(&mut rng, &dev, cfg.heads * hd, cfg.dim, 0.08)?,
+                wg: rand_mat(&mut rng, &dev, cfg.dim, cfg.ff, 0.08)?,
                 wu: rand_mat(&mut rng, &dev, cfg.dim, cfg.ff, 0.08)?,
                 wd: rand_mat(&mut rng, &dev, cfg.ff, cfg.dim, 0.08)?,
                 rms1: rand_vec(&mut rng, &dev, cfg.dim, 0.02)?.affine(1.0, 1.0)?,
@@ -206,6 +302,8 @@ impl TinyTransformer {
     ) -> Result<Tensor> {
         let t = resid.dim(0)?;
         let h = self.cfg.heads;
+        let hkv = self.cfg.kv_heads;
+        let rep = h / hkv.max(1);
         let hd = self.cfg.dim / h;
         rec.resid_pre = dump(resid)?;
         let n1 = ops::rms_norm(resid, &lw.rms1, 1e-5)?;
@@ -213,13 +311,21 @@ impl TinyTransformer {
             &n1.matmul(&lw.wq)?.reshape((t, h, hd))?.transpose(0, 1)?.contiguous()?,
             cos,
             sin,
+            self.cfg.rope_interleaved,
         )?;
-        let k = apply_rope(
-            &n1.matmul(&lw.wk)?.reshape((t, h, hd))?.transpose(0, 1)?.contiguous()?,
-            cos,
-            sin,
+        let k = repeat_kv(
+            &apply_rope(
+                &n1.matmul(&lw.wk)?.reshape((t, hkv, hd))?.transpose(0, 1)?.contiguous()?,
+                cos,
+                sin,
+                self.cfg.rope_interleaved,
+            )?,
+            rep,
         )?;
-        let v = n1.matmul(&lw.wv)?.reshape((t, h, hd))?.transpose(0, 1)?.contiguous()?;
+        let v = repeat_kv(
+            &n1.matmul(&lw.wv)?.reshape((t, hkv, hd))?.transpose(0, 1)?.contiguous()?,
+            rep,
+        )?;
         let kt = k.transpose(1, 2)?.contiguous()?;
         let scale = 1.0 / (hd as f64).sqrt();
         let mut scores = (q.matmul(&kt)?.affine(scale, 0.0)?.broadcast_add(mask))?;
@@ -233,7 +339,10 @@ impl TinyTransformer {
         let mid = (resid.broadcast_add(&attn_out))?;
         rec.resid_mid = dump(&mid)?;
         let n2 = ops::rms_norm(&mid, &lw.rms2, 1e-5)?;
-        let mut mlp_out = ops::silu(&n2.matmul(&lw.wu)?)?.matmul(&lw.wd)?;
+        // SwiGLU: (silu(x @ Wg) * (x @ Wu)) @ Wd.
+        let gate = ops::silu(&n2.matmul(&lw.wg)?)?;
+        let up = n2.matmul(&lw.wu)?;
+        let mut mlp_out = gate.broadcast_mul(&up)?.matmul(&lw.wd)?;
         if ablate == Some("mlp") {
             mlp_out = Tensor::zeros_like(&mlp_out)?;
         }
@@ -246,9 +355,24 @@ impl TinyTransformer {
     /// Full forward with hooks. `ablate` optionally zeroes one node
     /// ("attn" or "mlp") in `ablate_layer` — the activation-patching primitive.
     pub fn forward(&self, prompt: &str, ablate_layer: Option<usize>, ablate: Option<&str>) -> Result<FullTrace> {
-        let ids = self.tokenize(prompt);
+        self.forward_ids(&self.tokenize(prompt), ablate_layer, ablate)
+            .map(|mut tr| {
+                tr.prompt = prompt.to_string();
+                tr
+            })
+    }
+
+    /// Full forward from token ids (works with any tokenizer).
+    pub fn forward_ids(
+        &self,
+        ids: &[u32],
+        ablate_layer: Option<usize>,
+        ablate: Option<&str>,
+    ) -> Result<FullTrace> {
+        anyhow::ensure!(!ids.is_empty(), "need at least one token");
+        anyhow::ensure!(ids.len() <= self.cfg.max_seq, "ids longer than max_seq");
         let t = ids.len();
-        let idt = Tensor::from_vec(ids, t, &self.dev)?;
+        let idt = Tensor::from_vec(ids.to_vec(), t, &self.dev)?;
         let mut resid = self.tok_emb.index_select(&idt, 0)?.to_dtype(DType::F32)?;
         let mask = self.mask(t)?;
         let hd = self.cfg.dim / self.cfg.heads;
@@ -265,7 +389,7 @@ impl TinyTransformer {
         let normed = ops::rms_norm(&resid, &self.rms_f, 1e-5)?;
         let logits = normed.matmul(&self.whead)?;
         let logits_dump = dump(&logits)?;
-        Ok(FullTrace { prompt: prompt.to_string(), layers: layers_out, logits: logits_dump })
+        Ok(FullTrace { prompt: String::new(), layers: layers_out, logits: logits_dump })
     }
 
     /// Single-token step with KV-cache (no mask needed: causal by construction).
@@ -281,6 +405,8 @@ impl TinyTransformer {
         ablate: Option<&str>,
     ) -> Result<(Vec<f32>, Vec<LayerTrace>)> {
         let h = self.cfg.heads;
+        let hkv = self.cfg.kv_heads;
+        let rep = h / hkv.max(1);
         let hd = self.cfg.dim / h;
         let mut resid = x_tok.clone();
         let mut recs = Vec::new();
@@ -292,13 +418,21 @@ impl TinyTransformer {
                 &n1.matmul(&lw.wq)?.reshape((1, h, hd))?.transpose(0, 1)?.contiguous()?,
                 cos_row,
                 sin_row,
+                self.cfg.rope_interleaved,
             )?;
-            let k = apply_rope(
-                &n1.matmul(&lw.wk)?.reshape((1, h, hd))?.transpose(0, 1)?.contiguous()?,
-                cos_row,
-                sin_row,
+            let k = repeat_kv(
+                &apply_rope(
+                    &n1.matmul(&lw.wk)?.reshape((1, hkv, hd))?.transpose(0, 1)?.contiguous()?,
+                    cos_row,
+                    sin_row,
+                    self.cfg.rope_interleaved,
+                )?,
+                rep,
             )?;
-            let v = n1.matmul(&lw.wv)?.reshape((1, h, hd))?.transpose(0, 1)?.contiguous()?;
+            let v = repeat_kv(
+                &n1.matmul(&lw.wv)?.reshape((1, hkv, hd))?.transpose(0, 1)?.contiguous()?,
+                rep,
+            )?;
             let (k_all, v_all) = caches[i].append(&k, &v)?;
             let scale = 1.0 / (hd as f64).sqrt();
             let scores = q.matmul(&k_all.transpose(1, 2)?)?.affine(scale, 0.0)?;
@@ -313,7 +447,10 @@ impl TinyTransformer {
             let mid = resid.broadcast_add(&attn_out)?;
             rec.resid_mid = dump(&mid)?;
             let n2 = ops::rms_norm(&mid, &lw.rms2, 1e-5)?;
-            let mut mlp_out = ops::silu(&n2.matmul(&lw.wu)?)?.matmul(&lw.wd)?;
+            // SwiGLU: (silu(x @ Wg) * (x @ Wu)) @ Wd.
+            let gate = ops::silu(&n2.matmul(&lw.wg)?)?;
+            let up = n2.matmul(&lw.wu)?;
+            let mut mlp_out = gate.broadcast_mul(&up)?.matmul(&lw.wd)?;
             if abl == Some("mlp") {
                 mlp_out = Tensor::zeros_like(&mlp_out)?;
             }
@@ -337,7 +474,24 @@ impl TinyTransformer {
         seed: u64,
         eos: Option<u32>,
     ) -> Result<GenOutput> {
-        let mut ids = self.tokenize(prompt);
+        let ids = self.tokenize(prompt);
+        let mut out = self.generate_ids(&ids, max_tokens, temperature, seed, eos)?;
+        let bytes: Vec<u8> = out.tokens.iter().map(|&b| b as u8).collect();
+        out.text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(out)
+    }
+
+    /// Autoregressive generation from token ids (works with any tokenizer).
+    /// Returns prompt + generated ids; `text` is left empty for the caller to decode.
+    pub fn generate_ids(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        temperature: f32,
+        seed: u64,
+        eos: Option<u32>,
+    ) -> Result<GenOutput> {
+        let mut ids = prompt_ids.to_vec();
         let hd = self.cfg.dim / self.cfg.heads;
         let (cos_all, sin_all) = rope_tables(self.cfg.max_seq, hd, self.cfg.rope_theta);
         let cos_t = Tensor::from_vec(cos_all, (self.cfg.max_seq, hd / 2), &self.dev)?;
@@ -384,12 +538,140 @@ impl TinyTransformer {
             )?;
             last = row;
         }
-        let bytes: Vec<u8> = ids.iter().map(|&b| b as u8).collect();
-        Ok(GenOutput {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
-            tokens: ids,
-            steps: gen,
-        })
+        Ok(GenOutput { text: String::new(), tokens: ids, steps: gen })
+    }
+
+    /// Load Llama-family weights from a name -> (shape, flat f32) map.
+    /// HF linear weights are (out, in); they are transposed to our (in, out)
+    /// matmul convention on load. Embedding rows are used as-is.
+    /// Accepts HF (`model.layers.0.self_attn.q_proj.weight`) or GGUF
+    /// (`blk.0.attn_q.weight`) names — candle presents both in the same
+    /// (out, in) order, so only the names differ.
+    pub fn from_llama_map(
+        w: &HashMap<String, (Vec<usize>, Vec<f32>)>,
+        cfg: TraceConfig,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let dev = Device::Cpu;
+        let hd = cfg.dim / cfg.heads;
+        let get = |hf: &str, gguf: &str| -> Result<&(Vec<usize>, Vec<f32>)> {
+            w.get(hf).or_else(|| w.get(gguf)).with_context(|| {
+                format!("missing tensor '{hf}' (or GGUF alias '{gguf}')")
+            })
+        };
+        // (rows, cols) in HF/GGUF order -> (cols, rows) candle tensor.
+        let mat2 = |names: &(String, String), rows: usize, cols: usize| -> Result<Tensor> {
+            let (shape, data) = get(&names.0, &names.1)?;
+            anyhow::ensure!(
+                *shape == vec![rows, cols],
+                "{}.{}: expected shape [{rows},{cols}], got {shape:?}",
+                names.0,
+                names.1
+            );
+            Tensor::from_vec(transpose_flat(data, rows, cols), (cols, rows), &dev)
+                .map_err(anyhow::Error::from)
+        };
+        let vec1names = |names: &(String, String), n: usize| -> Result<Tensor> {
+            let (shape, data) = get(&names.0, &names.1)?;
+            anyhow::ensure!(*shape == vec![n], "{}.{}: expected shape [{n}], got {shape:?}", names.0, names.1);
+            Tensor::from_vec(data.clone(), n, &dev).map_err(anyhow::Error::from)
+        };
+        let (emb_shape, emb_data) = get("model.embed_tokens.weight", "token_embd.weight")?;
+        anyhow::ensure!(
+            *emb_shape == vec![cfg.vocab, cfg.dim],
+            "embed_tokens: expected [{},{}], got {emb_shape:?}",
+            cfg.vocab,
+            cfg.dim
+        );
+        let tok_emb = Tensor::from_vec(emb_data.clone(), (cfg.vocab, cfg.dim), &dev)?;
+        let mut layers = Vec::new();
+        for i in 0..cfg.layers {
+            let hfp = format!("model.layers.{i}");
+            let gfp = format!("blk.{i}");
+            let qn = |s: &str| match s {
+                "q" => (format!("{hfp}.self_attn.q_proj.weight"), format!("{gfp}.attn_q.weight")),
+                "k" => (format!("{hfp}.self_attn.k_proj.weight"), format!("{gfp}.attn_k.weight")),
+                "v" => (format!("{hfp}.self_attn.v_proj.weight"), format!("{gfp}.attn_v.weight")),
+                "o" => (format!("{hfp}.self_attn.o_proj.weight"), format!("{gfp}.attn_output.weight")),
+                "g" => (format!("{hfp}.mlp.gate_proj.weight"), format!("{gfp}.ffn_gate.weight")),
+                "u" => (format!("{hfp}.mlp.up_proj.weight"), format!("{gfp}.ffn_up.weight")),
+                "d" => (format!("{hfp}.mlp.down_proj.weight"), format!("{gfp}.ffn_down.weight")),
+                "n1" => (format!("{hfp}.input_layernorm.weight"), format!("{gfp}.attn_norm.weight")),
+                "n2" => (format!("{hfp}.post_attention_layernorm.weight"), format!("{gfp}.ffn_norm.weight")),
+                _ => unreachable!(),
+            };
+            let (qh, kh) = (qn("q"), qn("k"));
+            let (vh, oh) = (qn("v"), qn("o"));
+            let (gh, uh) = (qn("g"), qn("u"));
+            let (dh, n1h) = (qn("d"), qn("n1"));
+            let n2h = qn("n2");
+            layers.push(LayerWeights {
+                wq: mat2(&qh, cfg.heads * hd, cfg.dim)?,
+                wk: mat2(&kh, cfg.kv_heads * hd, cfg.dim)?,
+                wv: mat2(&vh, cfg.kv_heads * hd, cfg.dim)?,
+                wo: mat2(&oh, cfg.dim, cfg.heads * hd)?,
+                wg: mat2(&gh, cfg.ff, cfg.dim)?,
+                wu: mat2(&uh, cfg.ff, cfg.dim)?,
+                wd: mat2(&dh, cfg.dim, cfg.ff)?,
+                rms1: vec1names(&n1h, cfg.dim)?,
+                rms2: vec1names(&n2h, cfg.dim)?,
+            });
+        }
+        let rms_f = vec1names(
+            &("model.norm.weight".to_string(), "output_norm.weight".to_string()),
+            cfg.dim,
+        )?;
+        let whead = if cfg.tie_embeddings {
+            tok_emb.transpose(0, 1)?.contiguous()?
+        } else {
+            let (shape, data) = get("lm_head.weight", "output.weight")?;
+            anyhow::ensure!(
+                *shape == vec![cfg.vocab, cfg.dim],
+                "lm_head: expected [{},{}], got {shape:?}",
+                cfg.vocab,
+                cfg.dim
+            );
+            Tensor::from_vec(transpose_flat(data, cfg.vocab, cfg.dim), (cfg.dim, cfg.vocab), &dev)
+                .map_err(anyhow::Error::from)?
+        };
+        Ok(Self { cfg, dev, tok_emb, layers, rms_f, whead })
+    }
+
+    /// Negative log-likelihood of `ids[1..]` given each prefix (teacher forcing).
+/// Returns (total_nll, predicted_count). Powers the perplexity eval gate.
+    pub fn nll(&self, ids: &[u32]) -> Result<(f64, usize)> {
+        anyhow::ensure!(ids.len() >= 2, "need at least 2 tokens for NLL");
+        anyhow::ensure!(ids.len() <= self.cfg.max_seq, "ids longer than max_seq");
+        if let Some(&bad) = ids.iter().find(|&&i| i as usize >= self.cfg.vocab) {
+            anyhow::bail!("token id {bad} out of vocab {}", self.cfg.vocab);
+        }
+        let hd = self.cfg.dim / self.cfg.heads;
+        let (cos_all, sin_all) = rope_tables(self.cfg.max_seq, hd, self.cfg.rope_theta);
+        let cos_t = Tensor::from_vec(cos_all, (self.cfg.max_seq, hd / 2), &self.dev)?;
+        let sin_t = Tensor::from_vec(sin_all, (self.cfg.max_seq, hd / 2), &self.dev)?;
+        let mut caches: Vec<KvCache> =
+            (0..self.cfg.layers).map(|_| KvCache::new(1, self.cfg.max_seq)).collect();
+        let mut total = 0.0f64;
+        for pos in 0..ids.len() - 1 {
+            let idt = Tensor::from_vec(vec![ids[pos]], 1, &self.dev)?;
+            let x = self.tok_emb.index_select(&idt, 0)?.to_dtype(DType::F32)?;
+            let (row, _) = self.step(
+                &x,
+                &cos_t.narrow(0, pos, 1)?,
+                &sin_t.narrow(0, pos, 1)?,
+                &mut caches,
+                None,
+                None,
+            )?;
+            let max = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let mut sum = 0.0f64;
+            for &l in &row {
+                sum += ((l - max) as f64).exp();
+            }
+            let lp = (row[ids[pos + 1] as usize] - max) as f64 - sum.ln();
+            total -= lp;
+        }
+        Ok((total, ids.len() - 1))
     }
 
     /// Last-token residual stream of one layer — the LAT readout.
@@ -508,6 +790,118 @@ pub fn build_all_layers(
     Ok(map)
 }
 
+/// Efficient sweep: one forward per prompt, sliced per layer.
+/// Same output as `build_all_layers` with 2N forwards instead of 2N*L.
+pub fn build_sweep(
+    concept: &str,
+    stream: &str,
+    seed: u64,
+    model: &TinyTransformer,
+    pairs: &[(String, String)],
+) -> Result<HashMap<usize, weightsmithy_analyze::repe::ContrastCapture>> {
+    use weightsmithy_analyze::repe::{ContrastCapture, ContrastPair};
+    anyhow::ensure!(!pairs.is_empty(), "need at least one pair");
+    let layers = model.config().layers;
+    let dim = model.config().dim;
+    // Trace each prompt once.
+    let mut plus_traces = Vec::new();
+    let mut minus_traces = Vec::new();
+    for (plus, minus) in pairs {
+        plus_traces.push(model.forward(plus, None, None)?);
+        minus_traces.push(model.forward(minus, None, None)?);
+    }
+    let last_row = |tr: &FullTrace, layer: usize| -> Result<Vec<f32>> {
+        let rec = tr.layers.get(layer).with_context(|| format!("no layer {layer}"))?;
+        let seq = match stream {
+            "resid_pre" => &rec.resid_pre,
+            "attn_out" => &rec.attn_out,
+            "resid_mid" => &rec.resid_mid,
+            "mlp_out" => &rec.mlp_out,
+            "resid_post" => &rec.resid_post,
+            _ => anyhow::bail!("unknown stream key '{stream}'"),
+        };
+        let t = seq.shape[0];
+        Ok(seq.data[(t - 1) * dim..].to_vec())
+    };
+    let mut map = HashMap::new();
+    for l in 0..layers {
+        let mut out = Vec::new();
+        for (i, (pt, mt)) in plus_traces.iter().zip(minus_traces.iter()).enumerate() {
+            out.push(ContrastPair {
+                id: format!("pair{i}"),
+                plus: last_row(pt, l)?,
+                minus: last_row(mt, l)?,
+            });
+        }
+        let cap = ContrastCapture {
+            concept: concept.to_string(),
+            activation_key: format!("blocks.{l}.{stream}"),
+            dim,
+            seed,
+            pairs: out,
+        };
+        cap.validate()?;
+        map.insert(l, cap);
+    }
+    Ok(map)
+}
+
+/// Same as `build_capture` but from pre-tokenized id pairs (real tokenizers).
+pub fn build_capture_ids(
+    concept: &str,
+    layer: usize,
+    stream: &str,
+    seed: u64,
+    model: &TinyTransformer,
+    pairs: &[(Vec<u32>, Vec<u32>)],
+) -> Result<weightsmithy_analyze::repe::ContrastCapture> {
+    use weightsmithy_analyze::repe::{ContrastCapture, ContrastPair};
+    let dim = model.config().dim;
+    let mut out = Vec::new();
+    for (i, (plus, minus)) in pairs.iter().enumerate() {
+        let pt = model.forward_ids(plus, None, None)?;
+        let mt = model.forward_ids(minus, None, None)?;
+        let row = |tr: &FullTrace| -> Result<Vec<f32>> {
+            let rec = tr.layers.get(layer).with_context(|| format!("no layer {layer}"))?;
+            let seq = match stream {
+                "resid_pre" => &rec.resid_pre,
+                "attn_out" => &rec.attn_out,
+                "resid_mid" => &rec.resid_mid,
+                "mlp_out" => &rec.mlp_out,
+                "resid_post" => &rec.resid_post,
+                _ => anyhow::bail!("unknown stream key '{stream}'"),
+            };
+            let t = seq.shape[0];
+            Ok(seq.data[(t - 1) * dim..].to_vec())
+        };
+        out.push(ContrastPair { id: format!("pair{i}"), plus: row(&pt)?, minus: row(&mt)? });
+    }
+    let cap = ContrastCapture {
+        concept: concept.to_string(),
+        activation_key: format!("blocks.{layer}.{stream}"),
+        dim,
+        seed,
+        pairs: out,
+    };
+    cap.validate()?;
+    Ok(cap)
+}
+
+/// Sweep over id pairs (real-tokenizer analogue of `build_sweep`).
+pub fn build_sweep_ids(
+    concept: &str,
+    stream: &str,
+    seed: u64,
+    model: &TinyTransformer,
+    pairs: &[(Vec<u32>, Vec<u32>)],
+) -> Result<HashMap<usize, weightsmithy_analyze::repe::ContrastCapture>> {
+    let mut map = HashMap::new();
+    for l in 0..model.config().layers {
+        map.insert(l, build_capture_ids(concept, l, stream, seed, model, pairs)?);
+    }
+    Ok(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,8 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn rope_matches_hand_rotation() {
-        use candle_core::{DType, Device, Tensor};
+    fn rope_matches_hand_rotation() {        use candle_core::{DType, Device, Tensor};
         // head_dim 4 -> pairs (0,1) angle p*1.0, (2,3) angle p*0.01.
         let (cos_all, sin_all) = rope_tables(4, 4, 10000.0);
         let dev = Device::Cpu;
@@ -628,5 +1021,192 @@ mod tests {
         let eos_tok = a.tokens[3];
         let c = m.generate("abc", 8, 0.0, 99, Some(eos_tok)).unwrap();
         assert!(c.steps <= a.steps);
+    }
+
+    #[test]
+    fn halves_rope_matches_neo_x_convention() {
+        use candle_core::{Device, Tensor};
+        // head_dim 4, position 1: y = [x0*cos1 - x2*sin1, x1*cos01 - x3*sin01,
+        //                               x0*sin1 + x2*cos1, x1*sin01 + x3*cos01].
+        let (cos_all, sin_all) = rope_tables(4, 4, 10000.0);
+        let dev = Device::Cpu;
+        let cos = Tensor::from_vec(cos_all, (4, 2), &dev).unwrap();
+        let sin = Tensor::from_vec(sin_all, (4, 2), &dev).unwrap();
+        let x = Tensor::from_vec(vec![1.0f32, 0.0, 1.0, 0.0], (1, 1, 1, 4), &dev).unwrap();
+        let y = rotary_emb::rope(
+            &x,
+            &cos.narrow(0, 1, 1).unwrap(),
+            &sin.narrow(0, 1, 1).unwrap(),
+        )
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+        let (c1, s1, c01, s01) = (1.0f32.cos(), 1.0f32.sin(), 0.01f32.cos(), 0.01f32.sin());
+        assert!((y[0] - (c1 - s1)).abs() < 1e-5, "got {y:?}");
+        assert!((y[1] - (0.0 * c01 - 0.0 * s01)).abs() < 1e-5, "got {y:?}");
+        assert!((y[2] - (s1 + c1)).abs() < 1e-5, "got {y:?}");
+        assert!((y[3] - 0.0).abs() < 1e-5, "got {y:?}");
+    }
+
+    #[test]
+    fn repeat_kv_interleaves_in_order() {
+        use candle_core::{Device, Tensor};
+        let dev = Device::Cpu;
+        // (h_kv=1, t=1, hd=2) value [a,b], repeated x2 -> rows [a,b],[a,b].
+        let x = Tensor::from_vec(vec![3.0f32, 4.0], (1, 1, 2), &dev).unwrap();
+        let y = repeat_kv(&x, 2).unwrap();
+        assert_eq!(y.dims(), &[2, 1, 2]);
+        assert_eq!(y.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![3.0, 4.0, 3.0, 4.0]);
+        // n_rep 1 is identity.
+        let z = repeat_kv(&x, 1).unwrap();
+        assert_eq!(z.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn nll_is_finite_and_counts() {        let m = tiny();
+        let (nll, n) = m.nll(&[1, 2, 3]).unwrap();
+        assert_eq!(n, 2);
+        assert!(nll.is_finite() && nll >= 0.0);
+        assert!(m.nll(&[1]).is_err());
+    }
+
+    #[test]
+    fn sweep_matches_layer_by_layer() {
+        let m = tiny();
+        let pairs = vec![("ab".to_string(), "cd".to_string()), ("ef".to_string(), "gh".to_string())];
+        let a = build_all_layers("t", "resid_post", 1, &m, &pairs).unwrap();
+        let b = build_sweep("t", "resid_post", 1, &m, &pairs).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn transpose_flat_swaps_axes() {        // [[1,2,3],[4,5,6]] (2x3) -> [[1,4],[2,5],[3,6]] (3x2).
+        assert_eq!(
+            transpose_flat(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3),
+            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
+    }
+
+    #[test]
+    fn smollm2_config_parses() {
+        let json = r#"{"hidden_size":576,"intermediate_size":1536,"num_attention_heads":9,
+            "num_hidden_layers":30,"num_key_value_heads":3,"rms_norm_eps":1e-05,
+            "rope_theta":100000.0,"vocab_size":49152,"rope_interleaved":false,
+            "tie_word_embeddings":true}"#;
+        let c = LlamaHfConfig::from_json(json).unwrap();
+        assert!(!c.rope_interleaved);
+        assert!(c.tie_word_embeddings);
+        let t = c.to_trace_config(64);
+        assert_eq!((t.dim, t.heads, t.kv_heads, t.layers, t.ff), (576, 9, 3, 30, 1536));
+        assert_eq!(t.head_dim(), 64);
+    }
+
+    #[test]
+    fn llama_mapping_loads_synthetic_hf_names() {
+        use std::collections::HashMap;
+        // Tiny Llama-shaped map with real HF names; verifies the transpose
+        // convention and shape asserts without the 269 MB download.
+        let (dim, heads, kh, ff, vocab) = (8, 4, 2, 16, 32);
+        let hd = dim / heads;
+        let mut w: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+        let eye = |r: usize, c: usize| -> (Vec<usize>, Vec<f32>) {
+            let mut m = vec![0.0f32; r * c];
+            for i in 0..r.min(c) {
+                m[i * c + i] = 1.0;
+            }
+            (vec![r, c], m)
+        };
+        w.insert("model.embed_tokens.weight".into(), eye(vocab, dim));
+        for i in 0..1 {
+            let p = format!("model.layers.{i}");
+            w.insert(format!("{p}.self_attn.q_proj.weight"), eye(heads * hd, dim));
+            w.insert(format!("{p}.self_attn.k_proj.weight"), eye(kh * hd, dim));
+            w.insert(format!("{p}.self_attn.v_proj.weight"), eye(kh * hd, dim));
+            w.insert(format!("{p}.self_attn.o_proj.weight"), eye(dim, heads * hd));
+            w.insert(format!("{p}.mlp.gate_proj.weight"), eye(ff, dim));
+            w.insert(format!("{p}.mlp.up_proj.weight"), eye(ff, dim));
+            w.insert(format!("{p}.mlp.down_proj.weight"), eye(dim, ff));
+            w.insert(format!("{p}.input_layernorm.weight"), (vec![dim], vec![1.0; dim]));
+            w.insert(format!("{p}.post_attention_layernorm.weight"), (vec![dim], vec![1.0; dim]));
+        }
+        w.insert("model.norm.weight".into(), (vec![dim], vec![1.0; dim]));
+        let cfg = TraceConfig {
+            vocab, dim, heads, kv_heads: kh, layers: 1, ff,
+            max_seq: 16, seed: 0, rope_theta: 10000.0,
+            rope_interleaved: false, tie_embeddings: true,
+        };
+        let m = TinyTransformer::from_llama_map(&w, cfg).unwrap();
+        // Identity-ish weights: last-token stream must be finite and deterministic.
+        // (Prompt uses low bytes: synthetic vocab is only 32.)
+        let a = m.last_token("\x05\x06", 0, "resid_post").unwrap();
+        let b = m.last_token("\x05\x06", 0, "resid_post").unwrap();
+        assert_eq!(a, b);
+        assert!(a.iter().all(|v| v.is_finite()));
+        // Wrong tensor name must fail loudly, not silently zero-fill.
+        let mut bad = w.clone();
+        bad.remove("model.layers.0.mlp.gate_proj.weight");
+        assert!(TinyTransformer::from_llama_map(&bad, cfg).is_err());
+    }
+
+    #[test]
+    fn llama_mapping_accepts_gguf_names() {
+        use std::collections::HashMap;
+        // Same tiny map, GGUF naming — proves a GGUF file loads into the
+        // identical model as its safetensors twin (parity precondition).
+        let (dim, heads, kh, ff, vocab) = (8, 4, 2, 16, 32);
+        let hd = dim / heads;
+        let mut w: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+        let eye = |r: usize, c: usize| -> (Vec<usize>, Vec<f32>) {
+            let mut m = vec![0.0f32; r * c];
+            for i in 0..r.min(c) {
+                m[i * c + i] = 1.0;
+            }
+            (vec![r, c], m)
+        };
+        w.insert("token_embd.weight".into(), eye(vocab, dim));
+        for i in 0..1 {
+            let p = format!("blk.{i}");
+            w.insert(format!("{p}.attn_q.weight"), eye(heads * hd, dim));
+            w.insert(format!("{p}.attn_k.weight"), eye(kh * hd, dim));
+            w.insert(format!("{p}.attn_v.weight"), eye(kh * hd, dim));
+            w.insert(format!("{p}.attn_output.weight"), eye(dim, heads * hd));
+            w.insert(format!("{p}.ffn_gate.weight"), eye(ff, dim));
+            w.insert(format!("{p}.ffn_up.weight"), eye(ff, dim));
+            w.insert(format!("{p}.ffn_down.weight"), eye(dim, ff));
+            w.insert(format!("{p}.attn_norm.weight"), (vec![dim], vec![1.0; dim]));
+            w.insert(format!("{p}.ffn_norm.weight"), (vec![dim], vec![1.0; dim]));
+        }
+        w.insert("output_norm.weight".into(), (vec![dim], vec![1.0; dim]));
+        let cfg = TraceConfig {
+            vocab, dim, heads, kv_heads: kh, layers: 1, ff,
+            max_seq: 16, seed: 0, rope_theta: 10000.0,
+            rope_interleaved: false, tie_embeddings: true,
+        };
+        let m = TinyTransformer::from_llama_map(&w, cfg).unwrap();
+        let a = m.last_token("\x05\x06", 0, "resid_post").unwrap();
+        assert!(a.iter().all(|v| v.is_finite()));
+        // Identical weights under HF names must trace identically (order-proof).
+        let mut whf: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+        let ren = [
+            ("token_embd.weight", "model.embed_tokens.weight"),
+            ("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight"),
+            ("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight"),
+            ("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight"),
+            ("blk.0.attn_output.weight", "model.layers.0.self_attn.o_proj.weight"),
+            ("blk.0.ffn_gate.weight", "model.layers.0.mlp.gate_proj.weight"),
+            ("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight"),
+            ("blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight"),
+            ("blk.0.attn_norm.weight", "model.layers.0.input_layernorm.weight"),
+            ("blk.0.ffn_norm.weight", "model.layers.0.post_attention_layernorm.weight"),
+            ("output_norm.weight", "model.norm.weight"),
+        ];
+        for (g, h) in ren {
+            whf.insert(h.to_string(), w[g].clone());
+        }
+        let m2 = TinyTransformer::from_llama_map(&whf, cfg).unwrap();
+        let b = m2.last_token("\x05\x06", 0, "resid_post").unwrap();
+        assert_eq!(a, b);
     }
 }

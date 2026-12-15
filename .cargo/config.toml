@@ -1,0 +1,7 @@
+# WeightSmithy Windows MSVC builds use the static CRT (/MT).
+# Reason: llama-cpp-2's C++ libs and esaxx-rs (a `tokenizers` dep) both link
+# static CRT; mixing with Rust's default dynamic CRT fails at link time
+# (LNK2038/LNK1319). Static-everything links cleanly. Harmless for pure-Rust
+# builds (slightly bigger binaries, no behavior change).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

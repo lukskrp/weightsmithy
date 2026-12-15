@@ -104,6 +104,8 @@ enum Cmd {
         dim: usize,
     },
     /// Build RepE contrast captures from live candle traces (plus/minus pairs).
+    /// Default: byte-level toy model. With --model/--config/--tokenizer:
+    /// real pretrained Llama-family model + HF tokenizer.
     TraceCaptures {
         #[arg(long)]
         concept: String,
@@ -119,6 +121,12 @@ enum Cmd {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         out: PathBuf,
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
     },
     /// Autoregressive generation with RoPE + KV-cache (Phase A).
     GenerateTrace {
@@ -130,6 +138,42 @@ enum Cmd {
         temperature: f32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+    },
+    /// Generate with a real pretrained Llama-family model (Phase B).
+    /// --backend candle (default): full hooks + any format. --backend llama
+    /// (needs --features llama): llama.cpp on a GGUF file, F32/F16 patching.
+    GenerateReal {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, value_delimiter = ',')]
+        modes: Vec<PathBuf>,
+        #[arg(long, default_value = "candle")]
+        backend: String,
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Perplexity of a text under a real model (Phase B eval gate).
+    Perplexity {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        tokenizer: PathBuf,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: usize,
     },
 }
 
@@ -157,6 +201,40 @@ fn load_base_map(w: &dyn BaseWeights) -> Result<HashMap<String, (Vec<usize>, Vec
         mem.insert(t.name, (shape, data));
     }
     Ok(mem)
+}
+
+/// Load a real Llama-family model + tokenizer from files.
+/// Config's max_seq is capped for CPU memory (KV cache preallocates).
+fn load_real(
+    model: &PathBuf,
+    config: &PathBuf,
+    tokenizer: &PathBuf,
+) -> Result<(weightsmithy_trace::TinyTransformer, tokenizers::Tokenizer)> {
+    let (weights, tc, tok) = load_real_parts(model, config, tokenizer)?;
+    let m = weightsmithy_trace::TinyTransformer::from_llama_map(&weights, tc)?;
+    Ok((m, tok))
+}
+
+fn load_real_parts(
+    model: &PathBuf,
+    config: &PathBuf,
+    tokenizer: &PathBuf,
+) -> Result<(
+    HashMap<String, (Vec<usize>, Vec<f32>)>,
+    weightsmithy_trace::TraceConfig,
+    tokenizers::Tokenizer,
+)> {
+    use weightsmithy_trace::LlamaHfConfig;
+    let cfg_text =
+        std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
+    let hf = LlamaHfConfig::from_json(&cfg_text)?;
+    // Cap context for CPU memory (KV cache preallocates per layer).
+    let tc = hf.to_trace_config(2048);
+    let w = open_any(model)?;
+    let base = load_base_map(w.as_ref())?;
+    let tok = tokenizers::Tokenizer::from_file(tokenizer)
+        .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", tokenizer.display()))?;
+    Ok((base, tc, tok))
 }
 
 /// Insert `.suffix` before the file extension: `caps.json` -> `caps.layer1.json`.
@@ -339,14 +417,40 @@ fn main() -> Result<()> {
             println!("top next byte: {}", m.top_byte(&prompt)?);
             Ok(())
         }
-        Cmd::TraceCaptures { concept, plus, minus, stream, layer, seed, out } => {
-            use weightsmithy_trace::{TinyTransformer, TraceConfig, build_all_layers, build_capture};
+        Cmd::TraceCaptures { concept, plus, minus, stream, layer, seed, out, model, config, tokenizer } => {
+            use weightsmithy_trace::{TinyTransformer, TraceConfig, build_capture, build_sweep, build_sweep_ids, build_capture_ids};
             anyhow::ensure!(plus.len() == minus.len() && !plus.is_empty(), "need N>0 matched plus/minus pairs");
+            if let (Some(m), Some(c), Some(t)) = (model, config, tokenizer) {
+                let (rm, tok) = load_real(&m, &c, &t)?;
+                let enc = |s: &String| -> Result<Vec<u32>> {
+                    Ok(tok.encode(s.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec())
+                };
+                let mut id_pairs = Vec::new();
+                for (p, q) in plus.iter().zip(minus.iter()) {
+                    id_pairs.push((enc(p)?, enc(q)?));
+                }
+                if layer == "all" {
+                    let caps = build_sweep_ids(&concept, &stream, seed, &rm, &id_pairs)?;
+                    let mut keys: Vec<_> = caps.keys().collect();
+                    keys.sort();
+                    for l in keys {
+                        let p = suffixed(&out, &format!("layer{l}"));
+                        std::fs::write(&p, serde_json::to_string_pretty(&caps[l])?)?;
+                        println!("wrote {}", p.display());
+                    }
+                } else {
+                    let l: usize = layer.parse().context("layer must be an index or 'all'")?;
+                    let cap = build_capture_ids(&concept, l, &stream, seed, &rm, &id_pairs)?;
+                    std::fs::write(&out, serde_json::to_string_pretty(&cap)?)?;
+                    println!("wrote {}", out.display());
+                }
+                return Ok(());
+            }
             let pairs: Vec<(String, String)> =
                 plus.into_iter().zip(minus.into_iter()).collect();
             let m = TinyTransformer::new(TraceConfig { seed, ..Default::default() })?;
             if layer == "all" {
-                let caps = build_all_layers(&concept, &stream, seed, &m, &pairs)?;
+                let caps = build_sweep(&concept, &stream, seed, &m, &pairs)?;
                 let mut keys: Vec<_> = caps.keys().collect();
                 keys.sort();
                 for l in keys {
@@ -367,6 +471,75 @@ fn main() -> Result<()> {
             let m = TinyTransformer::new(TraceConfig { seed, ..Default::default() })?;
             let out = m.generate(&prompt, max_tokens, temperature, seed, None)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Cmd::GenerateReal { model, config, tokenizer, prompt, modes, backend, max_tokens, temperature, seed } => {
+            if backend == "llama" {
+                #[cfg(feature = "llama")]
+                {
+                    let mut loaded = Vec::new();
+                    for p in &modes {
+                        loaded.push(weightsmithy_modes::load(p)?);
+                    }
+                    let eng = weightsmithy_llama::LlamaEngine::load(&model, &loaded, seed, 2048)?;
+                    let out = eng.generate(&prompt, max_tokens, temperature)?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                    return Ok(());
+                }
+                #[cfg(not(feature = "llama"))]
+                {
+                    let _ = (&model, &modes, &seed);
+                    anyhow::bail!("backend 'llama' requires building with --features llama (pulls the C++ toolchain)");
+                }
+            }
+            anyhow::ensure!(backend == "candle", "unknown backend '{backend}' (expected 'candle' or 'llama')");
+            let config = config.context("--config is required for the candle backend")?;
+            let tokenizer = tokenizer.context("--tokenizer is required for the candle backend")?;
+            let (weights, tc, tok) = load_real_parts(&model, &config, &tokenizer)?;
+            let w = open_any(&model)?;
+            let mut flat: HashMap<String, Vec<f32>> =
+                weights.iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect();
+            let mut loaded = Vec::new();
+            for p in &modes {
+                let m = weightsmithy_modes::load(p)?;
+                weightsmithy_modes::verify_base(&m, &w.base_id())?;
+                loaded.push(m);
+            }
+            let conflicts = weightsmithy_core::apply_stack(&mut flat, &loaded)?;
+            let shapes: HashMap<String, Vec<usize>> =
+                weights.iter().map(|(k, (s, _))| (k.clone(), s.clone())).collect();
+            let patched: HashMap<String, (Vec<usize>, Vec<f32>)> = flat
+                .into_iter()
+                .map(|(k, v)| {
+                    let s = shapes.get(&k).cloned().unwrap_or_default();
+                    (k, (s, v))
+                })
+                .collect();
+            let m = weightsmithy_trace::TinyTransformer::from_llama_map(&patched, tc)?;
+            let enc = tok.encode(prompt.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let ids: Vec<u32> = enc.get_ids().to_vec();
+            let out = m.generate_ids(&ids, max_tokens, temperature, seed, None)?;
+            let text = tok.decode(&out.tokens[ids.len()..], true).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "prompt": prompt,
+                "text": text,
+                "tokens": out.tokens,
+                "steps": out.steps,
+                "modes": loaded.iter().map(|x| &x.name).collect::<Vec<_>>(),
+                "conflicts": conflicts,
+            }))?);
+            Ok(())
+        }
+        Cmd::Perplexity { model, config, tokenizer, text, max_tokens } => {
+            let (m, tok) = load_real(&model, &config, &tokenizer)?;
+            let enc = tok.encode(text.as_str(), false).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut ids: Vec<u32> = enc.get_ids().to_vec();
+            ids.truncate(max_tokens.max(2));
+            let (nll, n) = m.nll(&ids)?;
+            let ppl = (nll / n as f64).exp();
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "tokens": n + 1, "predicted": n, "nll": nll, "perplexity": ppl,
+            }))?);
             Ok(())
         }
     }

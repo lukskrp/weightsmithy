@@ -1,0 +1,18 @@
+{
+  "name": "terse-repe-soft",
+  "base_sha256": "sha256:19a74e8aa9d50cb9d9fac4d27194eeaf999d5f1c2a1171b428226ab548fea302",
+  "format_version": 1,
+  "patches": [
+    {
+      "tensor": "layer0.weight",
+      "indices": [
+        0,
+        1
+      ],
+      "deltas": [
+        -0.3254486,
+        -0.6337684
+      ]
+    }
+  ]
+}

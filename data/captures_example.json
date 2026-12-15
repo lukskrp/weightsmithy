@@ -1,0 +1,12 @@
+{
+  "concept": "terse-vs-verbose",
+  "activation_key": "resid.layer0",
+  "dim": 2,
+  "seed": 42,
+  "pairs": [
+    {"id": "leaves", "plus": [2.0, 0.1], "minus": [0.0, 0.0]},
+    {"id": "phytoplankton", "plus": [1.0, -0.1], "minus": [0.0, 0.0]},
+    {"id": "rivers", "plus": [3.0, 0.0], "minus": [1.0, 0.05]},
+    {"id": "desert", "plus": [2.5, 0.2], "minus": [0.5, -0.05]}
+  ]
+}

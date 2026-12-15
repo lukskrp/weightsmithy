@@ -1,0 +1,1 @@
+{"base_sha256": "sha256:19a74e8aa9d50cb9d9fac4d27194eeaf999d5f1c2a1171b428226ab548fea302", "format_version": 1, "name": "terse-poc", "patches": [{"deltas": [0.5], "indices": [1], "tensor": "layer0.weight"}, {"deltas": [], "indices": [], "tensor": "layer1.bias", "zeroed": [2]}]}

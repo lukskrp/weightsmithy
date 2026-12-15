@@ -1,0 +1,12 @@
+{
+  "concept": "terse-vs-verbose",
+  "activation_key": "resid.layer0",
+  "method": "top-pc",
+  "dim": 2,
+  "n_pairs": 4,
+  "vector": [
+    0.97821563,
+    0.20759149
+  ],
+  "mean_cosine": 0.9772997
+}

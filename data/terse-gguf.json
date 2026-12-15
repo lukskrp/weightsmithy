@@ -1,0 +1,18 @@
+{
+  "name": "terse-gguf",
+  "base_sha256": "sha256:e542d2ce46bb27d73416b65c6622a674474b0e3544358a3b8790e0250e3822ec",
+  "format_version": 1,
+  "patches": [
+    {
+      "tensor": "layer0.weight",
+      "indices": [
+        0,
+        1
+      ],
+      "deltas": [
+        -0.3254486,
+        -0.6337684
+      ]
+    }
+  ]
+}

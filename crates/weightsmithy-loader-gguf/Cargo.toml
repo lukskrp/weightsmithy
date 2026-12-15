@@ -1,0 +1,12 @@
+[package]
+name = "weightsmithy-loader-gguf"
+version = "0.1.0"
+edition = "2021"
+description = "GGUF loader with dequantize-on-read (candle-backed). Read-only; base file never modified."
+
+[dependencies]
+weightsmithy-core = { path = "../weightsmithy-core" }
+anyhow = { workspace = true }
+candle-core = "0.11"
+sha2 = "0.10"
+hex = "0.4"

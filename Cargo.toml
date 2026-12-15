@@ -1,0 +1,16 @@
+[workspace]
+members = [
+  "crates/weightsmithy-core",
+  "crates/weightsmithy-loader-safetensors",
+  "crates/weightsmithy-loader-gguf",
+  "crates/weightsmithy-analyze",
+  "crates/weightsmithy-modes",
+  "crates/weightsmithy-engine",
+  "crates/weightsmithy-cli",
+]
+resolver = "2"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

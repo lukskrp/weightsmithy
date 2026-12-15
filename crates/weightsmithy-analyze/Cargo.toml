@@ -1,0 +1,10 @@
+[package]
+name = "weightsmithy-analyze"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+weightsmithy-core = { path = "../weightsmithy-core" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

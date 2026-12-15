@@ -1,0 +1,9 @@
+{
+  "theme": "terse-vs-verbose explanations of photosynthesis",
+  "seed": 42,
+  "prompts": [
+    { "id": "constant-a", "prompt": "Explain photosynthesis tersely in one sentence. Content: leaves." },
+    { "id": "varied-b", "prompt": "Explain photosynthesis tersely in one sentence. Content: ocean phytoplankton." }
+  ],
+  "method": "Keep one constant theme (terseness instruction) while varying the content (leaves vs phytoplankton). Diff activation/weight-state between runs; deltas correlating with terseness persist across content swaps."
+}

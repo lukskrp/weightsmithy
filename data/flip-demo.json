@@ -1,0 +1,1 @@
+{"base_sha256": "sha256:19a74e8aa9d50cb9d9fac4d27194eeaf999d5f1c2a1171b428226ab548fea302", "format_version": 1, "name": "flip-demo", "patches": [{"deltas": [500.0, -500.0, 0.0], "indices": [0, 1, 2], "tensor": "layer1.bias"}]}

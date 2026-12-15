@@ -1,0 +1,20 @@
+[package]
+name = "weightsmithy-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "weightsmithy"
+path = "src/main.rs"
+
+[dependencies]
+weightsmithy-core = { path = "../weightsmithy-core" }
+weightsmithy-loader-safetensors = { path = "../weightsmithy-loader-safetensors" }
+weightsmithy-loader-gguf = { path = "../weightsmithy-loader-gguf" }
+weightsmithy-analyze = { path = "../weightsmithy-analyze" }
+weightsmithy-modes = { path = "../weightsmithy-modes" }
+weightsmithy-engine = { path = "../weightsmithy-engine" }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+safetensors = "0.4"
+clap = { version = "4", features = ["derive"] }

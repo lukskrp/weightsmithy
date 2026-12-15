@@ -87,6 +87,22 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         require_fidelity: bool,
     },
+    /// Import a standard PEFT LoRA adapter file as a v2 lora mode.
+    ImportLora {
+        #[arg(long)]
+        adapter: PathBuf,
+        /// adapter_config.json (provides lora_alpha unless --alpha is given).
+        #[arg(long)]
+        adapter_config: Option<PathBuf>,
+        #[arg(long)]
+        base: PathBuf,
+        /// LoRA alpha (PEFT scaling = alpha/rank). Overrides adapter_config.json.
+        #[arg(long)]
+        alpha: Option<f32>,
+        #[arg(long)]
+        name: String,
+        out: PathBuf,
+    },
     /// Measure a mode's behavior preservation: greedy agreement + perplexity drift (M4).
     Fidelity {
         #[arg(long)]
@@ -477,11 +493,16 @@ fn main() -> Result<()> {
             let rep = weightsmithy_modes::verify_file(&mode, &w.base_id(), &base, &budgets)?;
             if require_fidelity {
                 let m = weightsmithy_modes::load(&mode)?;
-                if m.fidelity.is_none() {
-                    anyhow::bail!(
+                match &m.fidelity {
+                    None => anyhow::bail!(
                         "verify FAILED for mode '{}': --require-fidelity set but the mode file carries no fidelity report (see `fidelity --attach`)",
                         m.name
-                    );
+                    ),
+                    Some(rep) if !rep.passed => anyhow::bail!(
+                        "verify FAILED for mode '{}': its attached fidelity report did not pass (agreement {:.3}, ppl delta {:+.3})",
+                        m.name, rep.agreement, rep.ppl_delta_frac
+                    ),
+                    Some(_) => {}
                 }
             }
             println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -489,6 +510,51 @@ fn main() -> Result<()> {
                 anyhow::bail!("verify FAILED for mode '{}'", rep.mode);
             }
             println!("verify PASSED for mode '{}'", rep.mode);
+            Ok(())
+        }
+        Cmd::ImportLora { adapter, adapter_config, base, alpha, name, out } => {
+            let aw = open_any(&adapter)?;
+            let amap: HashMap<String, (Vec<usize>, Vec<f32>)> = {
+                let mut m = HashMap::new();
+                for t in aw.list_tensors() {
+                    let (shape, data) = aw.get_f32(&t.name)?;
+                    m.insert(t.name, (shape, data));
+                }
+                m
+            };
+            let alpha = match (alpha, adapter_config) {
+                (Some(a), _) => a,
+                (None, Some(cfg)) => {
+                    let text = std::fs::read_to_string(&cfg)
+                        .with_context(|| format!("reading {}", cfg.display()))?;
+                    let v: serde_json::Value =
+                        serde_json::from_str(&text).context("parsing adapter_config.json")?;
+                    v.get("lora_alpha")
+                        .and_then(|a| a.as_f64())
+                        .with_context(|| format!("adapter_config {} has no numeric lora_alpha (pass --alpha)", cfg.display()))? as f32
+                }
+                (None, None) => anyhow::bail!("need --alpha or --adapter-config with lora_alpha"),
+            };
+            let patches = weightsmithy_modes::import_lora(&amap, alpha)?;
+            let bw = open_any(&base)?;
+            let bmap = load_base_map(bw.as_ref())?;
+            // Validate every patch against the base it will apply to.
+            for p in &patches {
+                let (_, bdata) = bmap.get(&p.tensor).with_context(|| {
+                    format!("adapter targets '{}', not in base {}", p.tensor, base.display())
+                })?;
+                p.validate(bdata.len())?;
+            }
+            let mut mode = weightsmithy_core::ModeFile::new(&name, &bw.base_id());
+            mode.patches = patches;
+            weightsmithy_modes::save(&mode, &out)?;
+            let bytes = std::fs::metadata(&out)?.len();
+            println!(
+                "imported {} LoRA tensors as mode '{name}' -> {} ({bytes} bytes, base {})",
+                mode.patches.len(),
+                out.display(),
+                bw.base_id()
+            );
             Ok(())
         }
         Cmd::Fidelity { model, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach } => {

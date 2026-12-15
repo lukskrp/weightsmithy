@@ -1,3 +1,5 @@
 /target/
 *.snap
 data/pretrained/
+# Regenerable via `import-lora` (see README); too large to version.
+data/squad-lora.json

@@ -119,6 +119,76 @@ pub fn verify_file(
     Ok(rep)
 }
 
+/// Import a standard PEFT LoRA adapter into `lora` patches (rank taken from
+/// each A matrix, alpha passed in — usually the adapter's `lora_alpha`).
+/// Accepts keys like `model.layers.0.self_attn.q_proj.lora_A.weight`, with or
+/// without a `base_model.model.` prefix. The `.lora_A` / `.lora_B` infix is
+/// stripped, leaving the full base tensor name (`...q_proj.weight`), which is
+/// what the base weight map is keyed by. Every A must have its B and vice
+/// versa; ranks must be consistent per tensor (PEFT uses one global rank,
+/// but this is checked per tensor so mixed-rank adapters fail loudly).
+pub fn import_lora(
+    adapter: &HashMap<String, (Vec<usize>, Vec<f32>)>,
+    lora_alpha: f32,
+) -> Result<Vec<weightsmithy_core::TensorPatch>> {
+    use std::collections::BTreeMap;
+    use weightsmithy_core::TensorPatch;
+    if !lora_alpha.is_finite() || lora_alpha == 0.0 {
+        anyhow::bail!("lora alpha must be finite and non-zero, got {lora_alpha}");
+    }
+    // (base tensor name) -> (A, B) slots.
+    let mut grouped: BTreeMap<String, (Option<(Vec<usize>, Vec<f32>)>, Option<(Vec<usize>, Vec<f32>)>)> =
+        BTreeMap::new();
+    for (name, (shape, data)) in adapter {
+        let stripped = name.strip_prefix("base_model.model.").unwrap_or(name);
+        // Strip the LoRA infix but keep the trailing `.weight`: base weight
+        // maps are keyed by full tensor names (`...q_proj.weight`).
+        let (base, is_a) = if let Some(b) = stripped.strip_suffix(".lora_A.weight") {
+            (format!("{b}.weight"), true)
+        } else if let Some(b) = stripped.strip_suffix(".lora_B.weight") {
+            (format!("{b}.weight"), false)
+        } else {
+            anyhow::bail!(
+                "adapter key '{name}' is not a LoRA A/B weight (expected '*.lora_A.weight' / '*.lora_B.weight')"
+            );
+        };
+        let entry = grouped.entry(base).or_insert((None, None));
+        let slot = if is_a { &mut entry.0 } else { &mut entry.1 };
+        if slot.is_some() {
+            anyhow::bail!("duplicate LoRA slot for '{name}'");
+        }
+        *slot = Some((shape.clone(), data.clone()));
+    }
+    if grouped.is_empty() {
+        anyhow::bail!("adapter contains no lora_A/lora_B weights");
+    }
+    let mut patches = Vec::new();
+    for (tensor, (a, b)) in grouped {
+        let (a_shape, a_data) =
+            a.with_context(|| format!("tensor '{tensor}': lora_A missing its lora_B"))?;
+        let (b_shape, b_data) =
+            b.with_context(|| format!("tensor '{tensor}': lora_B missing its lora_A"))?;
+        if a_shape.len() != 2 || b_shape.len() != 2 {
+            anyhow::bail!(
+                "tensor '{tensor}': LoRA factors must be 2-D, got A={a_shape:?} B={b_shape:?}"
+            );
+        }
+        let (r, inn) = (a_shape[0], a_shape[1]);
+        let out = b_shape[0];
+        if r == 0 || inn == 0 || out == 0 {
+            anyhow::bail!("tensor '{tensor}': degenerate LoRA shapes A={a_shape:?} B={b_shape:?}");
+        }
+        if b_shape[1] != r {
+            anyhow::bail!(
+                "tensor '{tensor}': B inner dim {} != rank {r} (A says rank {r})",
+                b_shape[1]
+            );
+        }
+        patches.push(TensorPatch::lora(&tensor, r, lora_alpha, a_data, b_data));
+    }
+    Ok(patches)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerifyTensor {
     pub tensor: String,
@@ -327,5 +397,60 @@ mod tests {
         let rep2 = verify_file(&p, "sha256:abc", &w, &tight).unwrap();
         assert!(!rep2.passed);
         assert!(rep2.file_reasons.iter().any(|r| r.contains("file_bytes")));
+    }
+
+    fn peft_map() -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        // Real PEFT naming, mixed prefixed and bare keys.
+        let mut m = HashMap::new();
+        m.insert(
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+            (vec![8, 576], vec![0.01; 8 * 576]),
+        );
+        m.insert(
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight".to_string(),
+            (vec![576, 8], vec![0.01; 576 * 8]),
+        );
+        m.insert(
+            "model.layers.1.mlp.down_proj.lora_A.weight".to_string(),
+            (vec![8, 1536], vec![0.02; 8 * 1536]),
+        );
+        m.insert(
+            "model.layers.1.mlp.down_proj.lora_B.weight".to_string(),
+            (vec![576, 8], vec![0.02; 576 * 8]),
+        );
+        m
+    }
+
+    #[test]
+    fn import_lora_maps_peft_naming() {
+        let patches = import_lora(&peft_map(), 16.0).unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].tensor, "model.layers.0.self_attn.q_proj.weight");
+        assert_eq!(patches[0].kind, weightsmithy_core::PatchKind::Lora);
+        assert_eq!(patches[0].lora.as_ref().unwrap().rank, 8);
+        assert_eq!(patches[0].lora.as_ref().unwrap().alpha, 16.0);
+        assert_eq!(patches[1].tensor, "model.layers.1.mlp.down_proj.weight");
+        // Every imported patch must validate against a matching base numel.
+        assert!(patches[0].validate(576 * 576).is_ok());
+        assert!(patches[1].validate(576 * 1536).is_ok());
+    }
+
+    #[test]
+    fn import_lora_rejects_broken_adapters() {
+        // Missing B.
+        let mut m = HashMap::new();
+        m.insert("w.lora_A.weight".to_string(), (vec![2, 4], vec![0.0; 8]));
+        assert!(import_lora(&m, 1.0).is_err());
+        // Non-LoRA key.
+        let mut m2 = HashMap::new();
+        m2.insert("w.weight".to_string(), (vec![4], vec![0.0; 4]));
+        assert!(import_lora(&m2, 1.0).is_err());
+        // Zero alpha.
+        assert!(import_lora(&peft_map(), 0.0).is_err());
+        // Empty adapter.
+        assert!(import_lora(&HashMap::new(), 16.0).is_err());
+        // Base names carry the .weight suffix, matching base weight maps.
+        let patches = import_lora(&peft_map(), 16.0).unwrap();
+        assert!(patches.iter().all(|p| p.tensor.ends_with(".weight")));
     }
 }

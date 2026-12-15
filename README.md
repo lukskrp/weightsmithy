@@ -128,6 +128,23 @@ cargo run -p weightsmithy-cli --example gen_tiny
 ./target/debug/weightsmithy extract-direction data/live-caps.layer1.json --method top-pc data/live-dir.json
 ```
 
+## Reproduce the standard-adapter import (real rank-8 PEFT LoRA)
+
+One-time downloads into `data/pretrained/smollm2-135M-instruct/` (gitignored):
+269 MB instruct base + tokenizer + config, 9.8 MB SQuAD LoRA (`nadaashraff/smollm2-135m-squad-lora`, rank 8, all 7 linears).
+
+```sh
+# import: PEFT naming -> 210 v2 lora patches, alpha from adapter_config.json
+./target/debug/weightsmithy import-lora --adapter data/pretrained/smollm2-135M-instruct/adapter_model.safetensors --adapter-config data/pretrained/smollm2-135M-instruct/adapter_config.json --base data/pretrained/smollm2-135M-instruct/model.safetensors --name squad-lora data/squad-lora.json
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M-instruct/model.safetensors data/squad-lora.json   # PASSES (gentle adapter: drift ~0.003)
+# the adapter genuinely steers: base answers fluently, adapted model goes extractive/degenerate off-format
+./target/debug/weightsmithy generate-real --model .../model.safetensors --config ... --tokenizer ... --prompt "Question: What is photosynthesis? Answer:" --max-tokens 32
+./target/debug/weightsmithy generate-real --model .../model.safetensors --config ... --tokenizer ... --prompt "Question: What is photosynthesis? Answer:" --max-tokens 32 --modes data/squad-lora.json
+# fidelity correctly FAILS it (agreement 0.09, ppl +16%): transformative edits fail a preservation gate, as designed
+./target/debug/weightsmithy fidelity --model ... --config ... --tokenizer ... --mode data/squad-lora.json --prompts "Question: What is photosynthesis? Answer:","Question: Who wrote Hamlet? Answer:" --max-tokens 16 --attach
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M-instruct/model.safetensors data/squad-lora.json --require-fidelity
+```
+
 ## Reproduce M4 (file-size budget + fidelity gate)
 
 ```sh

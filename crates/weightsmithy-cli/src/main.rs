@@ -66,6 +66,14 @@ enum Cmd {
         /// every linear layer). Exclusive with --from-direction.
         #[arg(long, default_value_t = false)]
         as_lora: bool,
+        /// Store a runtime steering patch instead of a weight patch: adds
+        /// alpha*v to a residual stream during generation. The tensor names
+        /// the layer to steer (e.g. model.layers.5.mlp.down_proj).
+        #[arg(long, default_value_t = false)]
+        as_steer: bool,
+        /// Residual stream to steer with --as-steer.
+        #[arg(long, default_value = "resid_post")]
+        stream: String,
         #[arg(long)]
         name: String,
         out: PathBuf,
@@ -404,25 +412,58 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::BakeMode { model, direction, tensor, alpha, threshold, from_direction, as_lora, name, out } => {
+        Cmd::BakeMode { model, direction, tensor, alpha, threshold, from_direction, as_lora, as_steer, stream, name, out } => {
             let w = open_any(&model)?;
             let text = std::fs::read_to_string(&direction)
                 .with_context(|| format!("reading {}", direction.display()))?;
             let dir: weightsmithy_analyze::repe::Direction =
                 serde_json::from_str(&text).context("parsing direction JSON")?;
+            let nflags = [from_direction, as_lora, as_steer].iter().filter(|&&b| b).count();
+            if nflags > 1 {
+                anyhow::bail!("--from-direction, --as-lora and --as-steer are exclusive (pick one encoding)");
+            }
+            let mut mode = weightsmithy_core::ModeFile::new(&name, &w.base_id());
+            if as_steer {
+                let stream: weightsmithy_core::Stream = stream.parse().with_context(|| {
+                    format!("--stream must be resid_pre, resid_mid, or resid_post (got '{stream}')")
+                })?;
+                let layer = weightsmithy_core::steer_layer_hint(&tensor).with_context(|| {
+                    format!("--tensor '{tensor}' does not name a layer (expected model.layers.{{i}}.* or blk.{{i}}.*)")
+                })?;
+                let target = format!("blocks.{layer}.{stream}");
+                let prov = weightsmithy_core::DirectionProvenance {
+                    concept: format!("{} (steer)", dir.concept),
+                    method: dir.method.clone(),
+                    mean_cosine: dir.mean_cosine,
+                    activation_key: dir.activation_key.clone(),
+                    seed: dir.seed,
+                };
+                let patch = weightsmithy_core::TensorPatch::steer(
+                    &target,
+                    dir.vector.clone(),
+                    alpha,
+                    Some(prov),
+                );
+                patch.validate(0)?;
+                let dim = dir.vector.len();
+                mode.patches.push(patch);
+                weightsmithy_modes::save(&mode, &out)?;
+                let bytes = std::fs::metadata(&out)?.len();
+                println!(
+                    "baked mode '{name}' as steer-add on {target} (alpha={alpha}, dim={dim}) -> {} ({bytes} bytes)",
+                    out.display()
+                );
+                return Ok(());
+            }
             let (shape, base) = w.get_f32(&tensor)
                 .with_context(|| format!("tensor '{tensor}' not in base"))?;
-            // Direction dim must match the output rows for both encodings.
+            // Direction dim must match the output rows for weight-baking encodings.
             if dir.vector.len() != shape.first().copied().unwrap_or(0) {
                 anyhow::bail!(
                     "direction dim {} != out rows {} for tensor '{tensor}' (shape {shape:?}); direction patches target residual-writing matrices",
                     dir.vector.len(),
                     shape.first().copied().unwrap_or(0)
                 );
-            }
-            let mut mode = weightsmithy_core::ModeFile::new(&name, &w.base_id());
-            if from_direction && as_lora {
-                anyhow::bail!("--from-direction and --as-lora are exclusive (pick one encoding)");
             }
             if from_direction {
                 let prov = weightsmithy_core::DirectionProvenance {
@@ -578,22 +619,26 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let patched_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&patched_map, tc)?;
+            let steering = weightsmithy_core::extract_steering(&[m.clone()])?;
+            if !steering.is_empty() {
+                println!("applying {} steer intervention(s) at generation time", steering.len());
+            }
             let enc = |s: &str| -> Result<Vec<u32>> {
                 Ok(tok.encode(s, true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec())
             };
             let mut agreements = Vec::new();
             for p in &prompts {
                 let ids = enc(p)?;
-                let a = base_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None)?;
-                let b = patched_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None)?;
+                let a = base_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None, &[])?;
+                let b = patched_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None, &steering)?;
                 let ga = &a.tokens[ids.len().min(a.tokens.len())..];
                 let gb = &b.tokens[ids.len().min(b.tokens.len())..];
                 agreements.push(weightsmithy_modes::token_agreement(ga, gb));
             }
             let agreement = agreements.iter().sum::<f32>() / agreements.len().max(1) as f32;
             let cal_ids = enc(&calibration)?;
-            let (nll_b, n_b) = base_eng.nll(&cal_ids)?;
-            let (nll_p, _) = patched_eng.nll(&cal_ids)?;
+            let (nll_b, n_b) = base_eng.nll(&cal_ids, &[])?;
+            let (nll_p, _) = patched_eng.nll(&cal_ids, &steering)?;
             let _ = n_b;
             // NOTE: nll() returns total NLL over (len-1) predicted tokens.
             let base_ppl = ((nll_b / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
@@ -653,7 +698,7 @@ fn main() -> Result<()> {
             use weightsmithy_trace::{TinyTransformer, TraceConfig};
             anyhow::ensure!(dim % 4 == 0, "dim must split across 4 heads");
             let m = TinyTransformer::new(TraceConfig { layers, dim, ..Default::default() })?;
-            let tr = m.forward(&prompt, None, None)?;
+            let tr = m.forward(&prompt, None, None, &[])?;
             println!("{}", serde_json::to_string_pretty(&tr)?);
             println!("top next byte: {}", m.top_byte(&prompt)?);
             Ok(())
@@ -710,7 +755,7 @@ fn main() -> Result<()> {
         Cmd::GenerateTrace { prompt, max_tokens, temperature, top_k, seed } => {
             use weightsmithy_trace::{TinyTransformer, TraceConfig};
             let m = TinyTransformer::new(TraceConfig { seed, ..Default::default() })?;
-            let out = m.generate(&prompt, max_tokens, temperature, top_k, seed, None)?;
+            let out = m.generate(&prompt, max_tokens, temperature, top_k, seed, None, &[])?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
@@ -757,9 +802,13 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let m = weightsmithy_trace::TinyTransformer::from_llama_map(&patched, tc)?;
+            let steering = weightsmithy_core::extract_steering(&loaded)?;
+            if !steering.is_empty() {
+                println!("applying {} steer intervention(s) at generation time", steering.len());
+            }
             let enc = tok.encode(prompt.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?;
             let ids: Vec<u32> = enc.get_ids().to_vec();
-            let out = m.generate_ids(&ids, max_tokens, temperature, top_k, seed, None)?;
+            let out = m.generate_ids(&ids, max_tokens, temperature, top_k, seed, None, &steering)?;
             let text = tok.decode(&out.tokens[ids.len()..], true).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "prompt": prompt,
@@ -776,7 +825,7 @@ fn main() -> Result<()> {
             let enc = tok.encode(text.as_str(), false).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut ids: Vec<u32> = enc.get_ids().to_vec();
             ids.truncate(max_tokens.max(2));
-            let (nll, n) = m.nll(&ids)?;
+            let (nll, n) = m.nll(&ids, &[])?;
             let ppl = (nll / n as f64).exp();
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                 "tokens": n + 1, "predicted": n, "nll": nll, "perplexity": ppl,

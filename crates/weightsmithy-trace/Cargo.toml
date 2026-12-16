@@ -5,6 +5,7 @@ edition = "2021"
 description = "WeightSmithy live tracing: real multi-layer decoder transformer in candle with per-layer hooks."
 
 [dependencies]
+weightsmithy-core = { path = "../weightsmithy-core" }
 weightsmithy-analyze = { path = "../weightsmithy-analyze" }
 anyhow = { workspace = true }
 serde = { workspace = true }

@@ -32,7 +32,8 @@ directions, or LoRA factors — never full weight copies. Engine wraps existing 
 - [x] Mode v2, M2 — LoRA encoding: `kind: lora` rank-r factors, all linear layers (`terse-lora.json`: 48 KB pretty / 8.4 KB payload); sparse/direction/LoRA proven behavior-identical on the same edit
 - [x] Mode v2, M3 — llama materialization: direction/LoRA → f32/F16 GGUF bytes; same late divergence through llama.cpp as candle
 - [x] Mode v2, M4 — verify v2: `--max-bytes` file budget (default 100 MB), `fidelity` command (greedy agreement + ppl drift, `--attach`), `verify --require-fidelity` fails closed; thresholds calibrated on SmolLM2 (agreement 1.0 vs 0.125 blowup)
-- [x] Mode v2, M5 — this ladder section: concept docs, honest boundary, compat statement
+- [x] Mode v2, M5 — ladder docs below: concept docs, honest boundary, compat statement
+- [x] Steer-add (runtime-steering fallback): `direction` + `rule: steer-add` on `blocks.{layer}.{resid_pre|mid|post}` adds alpha·v during generation (no weight change); `bake-mode --as-steer`; threaded through generate/fidelity; llama refuses with guidance. Measured: +alpha amplifies, −alpha suppresses; |α|≤10 sub-threshold here, α=−100 flips (calibrate per model)
 
 ## Modes: what a mode file is (v2 ladder)
 
@@ -42,12 +43,16 @@ stores full weights — it stores the *generator* of the edit, at one of three r
 | Rung | `kind` | Stores | Typical size | Covers |
 |---|---|---|---|---|
 | Surgical | `sparse-coo` | per-element indices + deltas | KBs | ROME-style edits, weight toggles |
-| Direction | `direction` | one vector + alpha + rule | ~13 KB | abliteration, baked steering (residual writers: `o_proj`, `down_proj`) |
+| Direction | `direction` + `rule: biproj` | one vector + alpha | ~13 KB | abliteration baked into residual writers (`o_proj`, `down_proj`) |
+| Steering | `direction` + `rule: steer-add` | one vector + alpha | ~13 KB | runtime activation steering (no weight change; needs activation hooks, so candle-only) |
 | Low-rank | `lora` | rank-r A/B factors | ~8 KB at r=1 | fine-tune-style edits on **any** linear layer (q/k/v/o, gate/up/down) |
 
-Direction patches materialize as the rank-1 projection `W' = (I − α·r·rᵀ)W` at load;
-LoRA patches as `W' = W + (α/r)·B·A`. Sparse patches apply directly. All three stack
-with last-wins semantics and identical conflict logging.
+Direction (biproj) patches materialize as the rank-1 projection `W' = (I − α·r·rᵀ)W`
+at load; steer-add patches skip weights entirely and add `α·v` to the named residual
+stream during generation; LoRA patches as `W' = W + (α/r)·B·A`. Sparse patches apply
+directly. All rungs stack with last-wins semantics and identical conflict logging.
+(+alpha *amplifies* the steered direction, −alpha suppresses it — opposite of bake-alpha,
+which removes; calibrate magnitude per model, see M4 notes.)
 
 **The honest boundary.** A mode can only be small when the edit has low-dimensional
 structure (a direction, a low-rank factor, a sparse set). An arbitrary full fine-tune
@@ -62,8 +67,6 @@ checkpoint but is expressible as KBs of direction or LoRA factors over one share
 missing `kind` defaults to `sparse-coo`, and format versions 1 and 2 are both accepted.
 v2 writers emit `format_version: 2`. No existing fixture changed; `apply`/`verify` on v1
 files behave exactly as before (see repro below).
-
-## Layout
 
 ## Layout
 
@@ -144,6 +147,24 @@ One-time downloads into `data/pretrained/smollm2-135M-instruct/` (gitignored):
 ./target/debug/weightsmithy fidelity --model ... --config ... --tokenizer ... --mode data/squad-lora.json --prompts "Question: What is photosynthesis? Answer:","Question: Who wrote Hamlet? Answer:" --max-tokens 16 --attach
 ./target/debug/weightsmithy verify data/pretrained/smollm2-135M-instruct/model.safetensors data/squad-lora.json --require-fidelity
 ```
+
+## Reproduce steer-add (runtime steering, no weight changes)
+
+```sh
+# bake: store the 576-float direction as a steer-add on blocks.5.resid_post (13 KB, touches 0 weights)
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model.safetensors data/real-dir.layer5.json --tensor model.layers.5.mlp.down_proj.weight --alpha 1.0 --as-steer --stream resid_post --name terse-steer data/real-terse-steer.json
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model.safetensors data/real-terse-steer.json   # touched 0, drift 0.0
+# generate with steering active (note the "applying N steer intervention(s)" line)
+./target/debug/weightsmithy generate-real --model ... --config ... --tokenizer ... --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-steer.json
+# fidelity measures WITH steering applied; llama backend refuses steer modes (no activation hooks there)
+./target/debug/weightsmithy fidelity --model ... --config ... --tokenizer ... --mode data/real-terse-steer.json --prompts ... --max-tokens 16
+```
+
+Steering semantics (measured, not assumed): `+alpha` *amplifies* the direction, `-alpha`
+*suppresses* it (opposite of bake-alpha, which removes). Magnitude must be calibrated:
+unit-norm directions at |alpha|<=10 leave greedy decoding unchanged on the test prompt
+(verify the machinery is live, not the idea dead — unit tests pin exact application);
+alpha=-100 flips generation. Rule of thumb: scale alpha to the residual stream, not to 1.
 
 ## Reproduce M4 (file-size budget + fidelity gate)
 

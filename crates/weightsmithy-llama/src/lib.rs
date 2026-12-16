@@ -261,8 +261,9 @@ impl weightsmithy_engine::InferenceEngine for LlamaEngine {
 
 impl LlamaEngine {
     /// Load a GGUF model, applying modes to a temp byte-copy before first inference.
-    /// Only F32/F16 tensors may be patched; quantized models load unpatched only
-    /// when `modes` is empty (any patch targeting them errors in `patch_gguf_bytes`).
+    /// Sparse, direction, and LoRA patches apply (dense ones materialize first;
+    /// quantized tensors go through dequant→patch→requant). Steer-add patches
+    /// are refused here — they need activation hooks, i.e. the candle backend.
     pub fn load(gguf: &Path, modes: &[ModeFile], seed: u64, n_ctx: u32) -> Result<Self> {
         use llama_cpp_2::llama_backend::LlamaBackend;
         use llama_cpp_2::model::LlamaModel;
@@ -410,6 +411,12 @@ fn materialize(gguf: &Path, modes: &[ModeFile]) -> Result<(String, String, Optio
     for m in modes {
         weightsmithy_modes::verify_base(m, &base_id)?;
         m.validate_format()?;
+    }
+    if modes.iter().flat_map(|m| &m.patches).any(|p| p.is_steer()) {
+        anyhow::bail!(
+            "llama backend cannot apply runtime steering (no activation hooks in llama.cpp); \
+             use the candle backend (`--backend candle`) for steer-add modes"
+        );
     }
     if modes.iter().all(|m| m.patches.is_empty()) {
         return Ok((base_id, gguf.display().to_string(), None));

@@ -5,7 +5,7 @@
 //! - Modes are small, diffable, versionable sparse files over a single base.
 //! - Analysis is reproducible: seeds + prompt sets are saved alongside results.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -142,7 +142,7 @@ fn default_alpha() -> f32 {
 }
 
 /// Provenance for direction patches: how the direction was found.
-/// Recorded automatically by `bake-mode --from-direction`.
+/// Recorded automatically by `bake-mode --from-direction` / `--as-lora`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DirectionProvenance {
     pub concept: String,
@@ -150,6 +150,66 @@ pub struct DirectionProvenance {
     pub mean_cosine: f32,
     pub activation_key: String,
     pub seed: u64,
+}
+
+/// Residual stream a `steer-add` patch targets. Only residual streams —
+/// steering a component output (`attn_out`, `mlp_out`) is refused loudly,
+/// as that changes the intervention's meaning.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    ResidPre,
+    ResidMid,
+    ResidPost,
+}
+
+impl std::str::FromStr for Stream {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "resid_pre" => Ok(Stream::ResidPre),
+            "resid_mid" => Ok(Stream::ResidMid),
+            "resid_post" => Ok(Stream::ResidPost),
+            other => anyhow::bail!(
+                "unknown residual stream '{other}' (expected resid_pre, resid_mid, or resid_post)"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Stream::ResidPre => "resid_pre",
+            Stream::ResidMid => "resid_mid",
+            Stream::ResidPost => "resid_post",
+        };
+        write!(f, "{s}")
+    }
+}
+
+/// A runtime steering intervention extracted from steer-add modes:
+/// add `alpha * vector` to `(layer, stream)` during generation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Steering {
+    pub layer: usize,
+    pub stream: Stream,
+    pub vector: Vec<f32>,
+    pub alpha: f32,
+}
+
+/// Parse a steer target of the form `blocks.{layer}.{stream}`.
+pub fn parse_steer_target(tensor: &str) -> Result<(usize, Stream)> {
+    let rest = tensor.strip_prefix("blocks.").with_context(|| {
+        format!("steer target '{tensor}' must look like blocks.{{layer}}.{{resid_pre|resid_mid|resid_post}}")
+    })?;
+    let (layer, stream) = rest.split_once('.').with_context(|| {
+        format!("steer target '{tensor}' must look like blocks.{{layer}}.{{resid_pre|resid_mid|resid_post}}")
+    })?;
+    let layer: usize = layer.parse().with_context(|| {
+        format!("steer target '{tensor}': '{layer}' is not a layer index")
+    })?;
+    Ok((layer, stream.parse()?))
 }
 
 /// Low-rank adapter payload: `delta = (alpha/rank) * B @ A` with
@@ -170,11 +230,16 @@ pub struct LoraData {
 ///   deltas (`patched[i] = base[i] + delta`); `zeroed` forces 0.0 ("off"
 ///   toggles), applied after deltas so off wins within a patch.
 ///   Across stacked modes, later modes win (see `apply_stack`).
-/// - `kind: direction`: `vector` (unit residual-stream direction, dim = out
-///   rows) + `alpha` is materialized at load as the rank-1 abliteration
-///   projection `W' = (I - alpha·r·rᵀ)W`. Only `rule: "biproj"` (residual
-///   writers: `o_proj`, `down_proj`) is supported; anything else is refused.
-///   `indices`/`deltas`/`zeroed`/`lora` must be empty for this kind.
+/// - `kind: direction` with `rule: "biproj"` (default): `vector` (unit
+///   residual-stream direction, dim = out rows) + `alpha` is materialized at
+///   load as the rank-1 abliteration projection `W' = (I - alpha·r·rᵀ)W`.
+///   Only residual writers (`o_proj`, `down_proj`).
+/// - `kind: direction` with `rule: "steer-add"`: no weight change at all.
+///   `tensor` names the activation stream (`blocks.{layer}.{resid_pre|
+///   resid_mid|resid_post}`) and `alpha * vector` is added to it during
+///   generation. The runtime-steering fallback for edits that must not
+///   (or cannot) touch weights.
+///   `indices`/`deltas`/`zeroed`/`lora` must be empty for both direction rules.
 /// - `kind: lora`: `lora` payload applied as `W' = W + (alpha/rank)·B·A` at
 ///   load. Valid on any linear layer. Other sparse/direction fields must be
 ///   empty for this kind.
@@ -237,6 +302,19 @@ impl TensorPatch {
         }
     }
 
+    /// Runtime-steering patch: adds `alpha * vector` to the named residual
+    /// stream during generation instead of touching any weight.
+    pub fn steer(tensor: &str, vector: Vec<f32>, alpha: f32, provenance: Option<DirectionProvenance>) -> Self {
+        let mut p = Self::direction(tensor, vector, alpha, provenance);
+        p.rule = Some("steer-add".to_string());
+        p
+    }
+
+    /// True for runtime-steering patches (no weight tensor involved).
+    pub fn is_steer(&self) -> bool {
+        self.kind == PatchKind::Direction && self.rule.as_deref() == Some("steer-add")
+    }
+
     pub fn lora(tensor: &str, rank: usize, alpha: f32, a: Vec<f32>, b: Vec<f32>) -> Self {
         Self {
             tensor: tensor.to_string(),
@@ -291,23 +369,33 @@ impl TensorPatch {
                 let v = self.vector.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("patch for '{}': direction kind needs a vector", self.tensor)
                 })?;
-                if v.is_empty() || numel % v.len() != 0 {
-                    anyhow::bail!(
-                        "patch for '{}': direction dim {} incompatible with numel {}",
-                        self.tensor,
-                        v.len(),
-                        numel
-                    );
-                }
-                match self.rule.as_deref().unwrap_or("biproj") {
-                    "biproj" => {}
-                    other => anyhow::bail!(
-                        "patch for '{}': unknown direction rule '{other}' (only 'biproj' on residual writers is supported)",
-                        self.tensor
-                    ),
+                if v.is_empty() || v.iter().any(|x| !x.is_finite()) {
+                    anyhow::bail!("patch for '{}': direction vector must be non-empty and finite", self.tensor);
                 }
                 if !self.alpha.is_finite() {
                     anyhow::bail!("patch for '{}': non-finite alpha", self.tensor);
+                }
+                match self.rule.as_deref().unwrap_or("biproj") {
+                    "biproj" => {
+                        // Bakes into a weight matrix: dim must divide the tensor.
+                        if numel % v.len() != 0 {
+                            anyhow::bail!(
+                                "patch for '{}': direction dim {} incompatible with numel {}",
+                                self.tensor,
+                                v.len(),
+                                numel
+                            );
+                        }
+                    }
+                    "steer-add" => {
+                        // No weight tensor involved; the name must parse as an
+                        // activation stream. Dim is checked against the model at load.
+                        parse_steer_target(&self.tensor).map(|_| ())?;
+                    }
+                    other => anyhow::bail!(
+                        "patch for '{}': unknown direction rule '{other}' (expected 'biproj' or 'steer-add')",
+                        self.tensor
+                    ),
                 }
             }
             PatchKind::Lora => {
@@ -413,6 +501,46 @@ impl ModeFile {
     }
 }
 
+/// Infer a steer target layer from a weight tensor name
+/// (`model.layers.{i}.*` or `blk.{i}.*`). Returns `None` when the name
+/// carries no layer index — the caller should ask for an explicit layer.
+pub fn steer_layer_hint(tensor: &str) -> Option<usize> {
+    for prefix in ["model.layers.", "blk."] {
+        if let Some(rest) = tensor.strip_prefix(prefix) {
+            let idx = rest.split('.').next()?;
+            if let Ok(i) = idx.parse::<usize>() {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Extract runtime-steering interventions from modes, in order.
+/// Non-steer patches are ignored (they apply to weights, not activations).
+pub fn extract_steering(modes: &[ModeFile]) -> Result<Vec<Steering>> {
+    let mut out = Vec::new();
+    for mode in modes {
+        mode.validate_format()?;
+        for p in &mode.patches {
+            if !p.is_steer() {
+                continue;
+            }
+            let (layer, stream) = parse_steer_target(&p.tensor)?;
+            let v = p.vector.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("steer patch '{}' has no vector", p.tensor)
+            })?;
+            out.push(Steering {
+                layer,
+                stream,
+                vector: v.clone(),
+                alpha: p.alpha,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Dense rank-1 abliteration deltas for `W` (flat row-major, `numel` entries):
 /// `delta[i] = -alpha * r[i / inn] * (r^T W)[i % inn]`, where `out = dim(r)`,
 /// `inn = numel / out`. Shared by baking (then sparsified) and load-time
@@ -489,6 +617,16 @@ pub fn materialize_deltas(base: &[f32], p: &TensorPatch, mode_name: &str) -> Res
             Ok(delta)
         }
         PatchKind::Direction => {
+            if p.is_steer() {
+                // Runtime steering: no weight change. Validated structurally
+                // (name parses, vector/alpha finite); dim is checked by the
+                // engine against its model at generation time.
+                if p.vector.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
+                    anyhow::bail!("mode '{mode_name}': steer patch '{}' has no vector", p.tensor);
+                }
+                parse_steer_target(&p.tensor)?;
+                return Ok(vec![0.0f32; base.len()]);
+            }
             let r = p.vector.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("mode '{mode_name}': direction patch '{}' has no vector", p.tensor)
             })?;
@@ -518,6 +656,8 @@ fn apply_patch(v: &mut [f32], p: &TensorPatch, mode_name: &str) -> Result<usize>
 }
 
 /// Apply one mode in-memory. Returns per-tensor touched counts.
+/// Steer patches touch no weights (they apply at generation time);
+/// they validate structurally and report 0 touched.
 pub fn apply_mode(
     weights: &mut std::collections::HashMap<String, Vec<f32>>,
     mode: &ModeFile,
@@ -525,6 +665,11 @@ pub fn apply_mode(
     mode.validate_format()?;
     let mut touched = Vec::new();
     for p in &mode.patches {
+        if p.is_steer() {
+            p.validate(0)?;
+            touched.push((p.tensor.clone(), 0));
+            continue;
+        }
         let v = weights.get_mut(&p.tensor).ok_or_else(|| {
             anyhow::anyhow!("mode '{}': tensor '{}' not in base", mode.name, p.tensor)
         })?;
@@ -556,6 +701,12 @@ pub fn apply_stack(
     for mode in modes {
         mode.validate_format()?;
         for p in &mode.patches {
+            if p.is_steer() {
+                // Runtime steering: no weight write, no conflict tracking.
+                // Engines apply steer patches in mode order at generation time.
+                p.validate(0)?;
+                continue;
+            }
             let v = weights.get_mut(&p.tensor).ok_or_else(|| {
                 anyhow::anyhow!("mode '{}': tensor '{}' not in base", mode.name, p.tensor)
             })?;
@@ -869,8 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_direction_roundtrips() {
-        let m = ModeFile {
+    fn v2_direction_roundtrips() {        let m = ModeFile {
             name: "d".into(),
             base_sha256: "x".into(),
             format_version: 2,
@@ -965,5 +1115,56 @@ mod tests {
         let back: ModeFile = serde_json::from_str(&text).unwrap();
         assert_eq!(m, back);
         assert_eq!(back.patches[0].kind, PatchKind::Lora);
+    }
+
+    #[test]
+    fn steer_target_parses_and_rejects() {
+        let (l, s) = parse_steer_target("blocks.5.resid_post").unwrap();
+        assert_eq!(l, 5);
+        assert_eq!(s, Stream::ResidPost);
+        assert!(parse_steer_target("blocks.x.resid_post").is_err());
+        assert!(parse_steer_target("model.layers.5.weight").is_err());
+        assert!(parse_steer_target("blocks.5.attn_out").is_err());
+    }
+
+    #[test]
+    fn steer_validate_needs_no_numel() {
+        // numel is irrelevant for steer (activation stream, not a weight).
+        let p = TensorPatch::steer("blocks.2.resid_mid", vec![0.1, -0.2], 1.5, None);
+        assert!(p.is_steer());
+        assert!(p.validate(0).is_ok());
+        assert!(p.validate(999).is_ok());
+        let mut bad = TensorPatch::steer("blocks.2.resid_mid", vec![], 1.5, None);
+        assert!(bad.validate(0).is_err());
+        bad = TensorPatch::steer("nope", vec![1.0], 1.5, None);
+        assert!(bad.validate(0).is_err());
+        bad = TensorPatch::steer("blocks.2.resid_mid", vec![f32::NAN], 1.5, None);
+        assert!(bad.validate(0).is_err());
+        // Non-steer direction still needs a compatible numel.
+        let d = TensorPatch::direction("w", vec![1.0, 0.0], 1.0, None);
+        assert!(!d.is_steer());
+        assert!(d.validate(4).is_ok());
+        assert!(d.validate(3).is_err());
+    }
+
+    #[test]
+    fn extract_steering_filters_and_orders() {
+        let m = ModeFile {
+            name: "m".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            fidelity: None,
+            patches: vec![
+                TensorPatch::sparse("w", vec![0], vec![1.0], vec![]),
+                TensorPatch::steer("blocks.1.resid_post", vec![0.5; 4], 2.0, None),
+                TensorPatch::direction("w2", vec![1.0, 0.0], 1.0, None),
+            ],
+        };
+        let s = extract_steering(&[m]).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].layer, 1);
+        assert_eq!(s[0].stream, Stream::ResidPost);
+        assert_eq!(s[0].vector, vec![0.5; 4]);
+        assert_eq!(s[0].alpha, 2.0);
     }
 }

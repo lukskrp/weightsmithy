@@ -15,6 +15,7 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::{kv_cache::KvCache, ops, rotary_emb};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use weightsmithy_core::{Steering, Stream as ResidualStream};
 
 // ---------------------------------------------------------------------------
 // Config + deterministic init
@@ -303,11 +304,13 @@ impl TinyTransformer {
     fn block(
         &self,
         lw: &LayerWeights,
+        layer: usize,
         resid: &Tensor,
         mask: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
         ablate: Option<&str>,
+        steering: &[weightsmithy_core::Steering],
         rec: &mut LayerTrace,
     ) -> Result<Tensor> {
         let t = resid.dim(0)?;
@@ -315,8 +318,9 @@ impl TinyTransformer {
         let hkv = self.cfg.kv_heads;
         let rep = h / hkv.max(1);
         let hd = self.cfg.dim / h;
-        rec.resid_pre = dump(resid)?;
-        let n1 = ops::rms_norm(resid, &lw.rms1, 1e-5)?;
+        let resid = apply_steer(resid, &self.dev, layer, ResidualStream::ResidPre, steering)?;
+        rec.resid_pre = dump(&resid)?;
+        let n1 = ops::rms_norm(&resid, &lw.rms1, 1e-5)?;
         let q = apply_rope(
             &n1.matmul(&lw.wq)?.reshape((t, h, hd))?.transpose(0, 1)?.contiguous()?,
             cos,
@@ -346,7 +350,7 @@ impl TinyTransformer {
             attn_out = Tensor::zeros_like(&attn_out)?;
         }
         rec.attn_out = dump(&attn_out)?;
-        let mid = (resid.broadcast_add(&attn_out))?;
+        let mid = apply_steer(&resid.broadcast_add(&attn_out)?, &self.dev, layer, ResidualStream::ResidMid, steering)?;
         rec.resid_mid = dump(&mid)?;
         let n2 = ops::rms_norm(&mid, &lw.rms2, 1e-5)?;
         // SwiGLU: (silu(x @ Wg) * (x @ Wu)) @ Wd.
@@ -357,15 +361,16 @@ impl TinyTransformer {
             mlp_out = Tensor::zeros_like(&mlp_out)?;
         }
         rec.mlp_out = dump(&mlp_out)?;
-        let post = mid.broadcast_add(&mlp_out)?;
+        let post = apply_steer(&mid.broadcast_add(&mlp_out)?, &self.dev, layer, ResidualStream::ResidPost, steering)?;
         rec.resid_post = dump(&post)?;
         Ok(post)
     }
 
     /// Full forward with hooks. `ablate` optionally zeroes one node
     /// ("attn" or "mlp") in `ablate_layer` — the activation-patching primitive.
-    pub fn forward(&self, prompt: &str, ablate_layer: Option<usize>, ablate: Option<&str>) -> Result<FullTrace> {
-        self.forward_ids(&self.tokenize(prompt), ablate_layer, ablate)
+    /// `steering` applies per-layer residual interventions (empty = pure base).
+    pub fn forward(&self, prompt: &str, ablate_layer: Option<usize>, ablate: Option<&str>, steering: &[Steering]) -> Result<FullTrace> {
+        self.forward_ids(&self.tokenize(prompt), ablate_layer, ablate, steering)
             .map(|mut tr| {
                 tr.prompt = prompt.to_string();
                 tr
@@ -373,11 +378,13 @@ impl TinyTransformer {
     }
 
     /// Full forward from token ids (works with any tokenizer).
+    /// `steering` applies per-layer residual interventions (empty = pure base).
     pub fn forward_ids(
         &self,
         ids: &[u32],
         ablate_layer: Option<usize>,
         ablate: Option<&str>,
+        steering: &[Steering],
     ) -> Result<FullTrace> {
         anyhow::ensure!(!ids.is_empty(), "need at least one token");
         anyhow::ensure!(ids.len() <= self.cfg.max_seq, "ids longer than max_seq");
@@ -393,7 +400,7 @@ impl TinyTransformer {
         for (i, lw) in self.layers.iter().enumerate() {
             let mut rec = LayerTrace::default();
             let abl = if ablate_layer == Some(i) { ablate } else { None };
-            resid = self.block(lw, &resid, &mask, &cos, &sin, abl, &mut rec)?;
+            resid = self.block(lw, i, &resid, &mask, &cos, &sin, abl, steering, &mut rec)?;
             layers_out.push(rec);
         }
         let normed = ops::rms_norm(&resid, &self.rms_f, 1e-5)?;
@@ -413,6 +420,7 @@ impl TinyTransformer {
         caches: &mut [KvCache],
         ablate_layer: Option<usize>,
         ablate: Option<&str>,
+        steering: &[Steering],
     ) -> Result<(Vec<f32>, Vec<LayerTrace>)> {
         let h = self.cfg.heads;
         let hkv = self.cfg.kv_heads;
@@ -422,6 +430,7 @@ impl TinyTransformer {
         let mut recs = Vec::new();
         for (i, lw) in self.layers.iter().enumerate() {
             let mut rec = LayerTrace::default();
+            resid = apply_steer(&resid, &self.dev, i, ResidualStream::ResidPre, steering)?;
             rec.resid_pre = dump(&resid)?;
             let n1 = ops::rms_norm(&resid, &lw.rms1, 1e-5)?;
             let q = apply_rope(
@@ -454,7 +463,7 @@ impl TinyTransformer {
                 attn_out = Tensor::zeros_like(&attn_out)?;
             }
             rec.attn_out = dump(&attn_out)?;
-            let mid = resid.broadcast_add(&attn_out)?;
+            let mid = apply_steer(&resid.broadcast_add(&attn_out)?, &self.dev, i, ResidualStream::ResidMid, steering)?;
             rec.resid_mid = dump(&mid)?;
             let n2 = ops::rms_norm(&mid, &lw.rms2, 1e-5)?;
             // SwiGLU: (silu(x @ Wg) * (x @ Wu)) @ Wd.
@@ -465,7 +474,7 @@ impl TinyTransformer {
                 mlp_out = Tensor::zeros_like(&mlp_out)?;
             }
             rec.mlp_out = dump(&mlp_out)?;
-            resid = mid.broadcast_add(&mlp_out)?;
+            resid = apply_steer(&mid.broadcast_add(&mlp_out)?, &self.dev, i, ResidualStream::ResidPost, steering)?;
             rec.resid_post = dump(&resid)?;
             recs.push(rec);
         }
@@ -476,6 +485,7 @@ impl TinyTransformer {
 
     /// Autoregressive generation: prefill the prompt through the cache,
     /// then sample step by step. Returns tokens (prompt + generated).
+    /// `steering` applies per-layer residual interventions during every step.
     pub fn generate(
         &self,
         prompt: &str,
@@ -484,9 +494,11 @@ impl TinyTransformer {
         top_k: usize,
         seed: u64,
         eos: Option<u32>,
+        steering: &[Steering],
     ) -> Result<GenOutput> {
         let ids = self.tokenize(prompt);
-        let mut out = self.generate_ids(&ids, max_tokens, temperature, top_k, seed, eos)?;
+        let mut out =
+            self.generate_ids(&ids, max_tokens, temperature, top_k, seed, eos, steering)?;
         let bytes: Vec<u8> = out.tokens.iter().map(|&b| b as u8).collect();
         out.text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(out)
@@ -504,6 +516,7 @@ impl TinyTransformer {
         top_k: usize,
         seed: u64,
         eos: Option<u32>,
+        steering: &[Steering],
     ) -> Result<GenOutput> {
         let mut ids = prompt_ids.to_vec();
         let hd = self.cfg.dim / self.cfg.heads;
@@ -525,6 +538,7 @@ impl TinyTransformer {
                 &mut caches,
                 None,
                 None,
+                steering,
             )?;
             trace.push(StepTrace {
                 pos,
@@ -556,6 +570,7 @@ impl TinyTransformer {
                 &mut caches,
                 None,
                 None,
+                steering,
             )?;
             trace.push(StepTrace {
                 pos,
@@ -666,7 +681,8 @@ impl TinyTransformer {
 
     /// Negative log-likelihood of `ids[1..]` given each prefix (teacher forcing).
 /// Returns (total_nll, predicted_count). Powers the perplexity eval gate.
-    pub fn nll(&self, ids: &[u32]) -> Result<(f64, usize)> {
+/// `steering` applies during scoring too, so patched-model NLL reflects steering.
+    pub fn nll(&self, ids: &[u32], steering: &[Steering]) -> Result<(f64, usize)> {
         anyhow::ensure!(ids.len() >= 2, "need at least 2 tokens for NLL");
         anyhow::ensure!(ids.len() <= self.cfg.max_seq, "ids longer than max_seq");
         if let Some(&bad) = ids.iter().find(|&&i| i as usize >= self.cfg.vocab) {
@@ -689,6 +705,7 @@ impl TinyTransformer {
                 &mut caches,
                 None,
                 None,
+                steering,
             )?;
             let max = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
             let mut sum = 0.0f64;
@@ -702,8 +719,9 @@ impl TinyTransformer {
     }
 
     /// Last-token residual stream of one layer — the LAT readout.
+    /// Captures always run unsteered (steering is the intervention, not the measurement).
     pub fn last_token(&self, prompt: &str, layer: usize, key: &str) -> Result<Vec<f32>> {
-        let tr = self.forward(prompt, None, None)?;
+        let tr = self.forward(prompt, None, None, &[])?;
         let rec = tr.layers.get(layer).with_context(|| format!("no layer {layer}"))?;
         let seq = match key {
             "resid_pre" => &rec.resid_pre,
@@ -719,7 +737,7 @@ impl TinyTransformer {
 
     /// Top predicted byte at the last position (for CLI display).
     pub fn top_byte(&self, prompt: &str) -> Result<u32> {
-        let tr = self.forward(prompt, None, None)?;
+        let tr = self.forward(prompt, None, None, &[])?;
         let t = tr.logits.shape[0];
         let v = self.cfg.vocab;
         let row = &tr.logits.data[(t - 1) * v..];
@@ -731,6 +749,30 @@ impl TinyTransformer {
         }
         Ok(best as u32)
     }
+}
+
+/// Add all matching steering deltas (`alpha * vector`, residual dim) to `x`.
+/// `x` is `(t, dim)`; the delta broadcasts over rows.
+fn apply_steer(
+    x: &Tensor,
+    dev: &Device,
+    layer: usize,
+    stream: weightsmithy_core::Stream,
+    steering: &[weightsmithy_core::Steering],
+) -> Result<Tensor> {
+    let mut y = x.clone();
+    for s in steering.iter().filter(|s| s.layer == layer && s.stream == stream) {
+        anyhow::ensure!(
+            s.vector.len() == x.dim(x.rank() - 1)?,
+            "steer vector dim {} != stream dim {}",
+            s.vector.len(),
+            x.dim(x.rank() - 1)?
+        );
+        let d: Vec<f32> = s.vector.iter().map(|v| v * s.alpha).collect();
+        let dt = Tensor::from_vec(d, (1, s.vector.len()), dev)?;
+        y = y.broadcast_add(&dt)?;
+    }
+    Ok(y)
 }
 
 fn dump(t: &Tensor) -> Result<Mat> {
@@ -846,8 +888,8 @@ pub fn build_sweep(
     let mut plus_traces = Vec::new();
     let mut minus_traces = Vec::new();
     for (plus, minus) in pairs {
-        plus_traces.push(model.forward(plus, None, None)?);
-        minus_traces.push(model.forward(minus, None, None)?);
+        plus_traces.push(model.forward(plus, None, None, &[])?);
+        minus_traces.push(model.forward(minus, None, None, &[])?);
     }
     let last_row = |tr: &FullTrace, layer: usize| -> Result<Vec<f32>> {
         let rec = tr.layers.get(layer).with_context(|| format!("no layer {layer}"))?;
@@ -898,8 +940,8 @@ pub fn build_capture_ids(
     let dim = model.config().dim;
     let mut out = Vec::new();
     for (i, (plus, minus)) in pairs.iter().enumerate() {
-        let pt = model.forward_ids(plus, None, None)?;
-        let mt = model.forward_ids(minus, None, None)?;
+        let pt = model.forward_ids(plus, None, None, &[])?;
+        let mt = model.forward_ids(minus, None, None, &[])?;
         let row = |tr: &FullTrace| -> Result<Vec<f32>> {
             let rec = tr.layers.get(layer).with_context(|| format!("no layer {layer}"))?;
             let seq = match stream {
@@ -952,8 +994,8 @@ mod tests {
     #[test]
     fn forward_is_deterministic_and_sized() {
         let m = tiny();
-        let a = m.forward("hello leaves", None, None).unwrap();
-        let b = m.forward("hello leaves", None, None).unwrap();
+        let a = m.forward("hello leaves", None, None, &[]).unwrap();
+        let b = m.forward("hello leaves", None, None, &[]).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.layers.len(), 2);
         assert_eq!(a.layers[0].resid_post.shape, vec![12, 16]);
@@ -973,8 +1015,8 @@ mod tests {
     fn ablation_is_causal() {
         // Zeroing a node's output must move the logits: hooks capture causal nodes.
         let m = tiny();
-        let base = m.forward("hello leaves", None, None).unwrap();
-        let cut = m.forward("hello leaves", Some(1), Some("mlp")).unwrap();
+        let base = m.forward("hello leaves", None, None, &[]).unwrap();
+        let cut = m.forward("hello leaves", Some(1), Some("mlp"), &[]).unwrap();
         assert_ne!(base.logits.data, cut.logits.data);
         // ...but untouched layers must match exactly.
         assert_eq!(base.layers[0].resid_post, cut.layers[0].resid_post);
@@ -1029,12 +1071,12 @@ mod tests {
     fn kv_cache_matches_full_forward() {
         // Stepwise prefill through the cache must equal the masked full forward.
         let m = tiny();
-        let full = m.forward("hello leaves", None, None).unwrap();
+        let full = m.forward("hello leaves", None, None, &[]).unwrap();
         let t = 12; // len("hello leaves")
         let v = 256;
         let full_last = &full.logits.data[(t - 1) * v..];
         // Reproduce prefill stepwise via generate with max_tokens 0.
-        let gen = m.generate("hello leaves", 0, 0.0, 0, 7, None).unwrap();
+        let gen = m.generate("hello leaves", 0, 0.0, 0, 7, None, &[]).unwrap();
         assert_eq!(gen.steps, 0);
         assert_eq!(gen.tokens.len(), t);
         // Now one greedy step from each path must agree: compare generate's
@@ -1045,28 +1087,28 @@ mod tests {
                 best = i;
             }
         }
-        let gen1 = m.generate("hello leaves", 1, 0.0, 0, 7, None).unwrap();
+        let gen1 = m.generate("hello leaves", 1, 0.0, 0, 7, None, &[]).unwrap();
         assert_eq!(gen1.tokens[t], best as u32);
     }
 
     #[test]
     fn generate_is_deterministic_and_stops() {
         let m = tiny();
-        let a = m.generate("abc", 8, 0.0, 0, 99, None).unwrap();
-        let b = m.generate("abc", 8, 0.0, 0, 99, None).unwrap();
+        let a = m.generate("abc", 8, 0.0, 0, 99, None, &[]).unwrap();
+        let b = m.generate("abc", 8, 0.0, 0, 99, None, &[]).unwrap();
         assert_eq!(a, b);
         assert!(a.steps <= 8);
         // EOS stop: feed a byte we force as EOS after 1 step is enough to check plumbing.
         let eos_tok = a.tokens[3];
-        let c = m.generate("abc", 8, 0.0, 0, 99, Some(eos_tok)).unwrap();
+        let c = m.generate("abc", 8, 0.0, 0, 99, Some(eos_tok), &[]).unwrap();
         assert!(c.steps <= a.steps);
     }
 
     #[test]
     fn top_k_one_equals_greedy() {
         let m = tiny();
-        let g = m.generate("hello leaves", 4, 0.0, 0, 7, None).unwrap();
-        let k = m.generate("hello leaves", 4, 1.0, 1, 7, None).unwrap();
+        let g = m.generate("hello leaves", 4, 0.0, 0, 7, None, &[]).unwrap();
+        let k = m.generate("hello leaves", 4, 1.0, 1, 7, None, &[]).unwrap();
         assert_eq!(g.tokens, k.tokens);
     }
 
@@ -1074,7 +1116,7 @@ mod tests {
     fn per_step_trace_covers_every_position() {
         let m = tiny();
         // "ab" -> 2 prompt tokens + up to 3 decoded = 5 traced steps.
-        let out = m.generate("ab", 3, 0.0, 0, 11, None).unwrap();
+        let out = m.generate("ab", 3, 0.0, 0, 11, None, &[]).unwrap();
         assert_eq!(out.trace.len(), out.tokens.len());
         for (i, st) in out.trace.iter().enumerate() {
             assert_eq!(st.pos, i);
@@ -1084,6 +1126,60 @@ mod tests {
             assert_eq!(st.logits.data.len(), 256);
             assert!(st.layers.iter().all(|l| l.resid_post.data.iter().all(|v| v.is_finite())));
         }
+    }
+
+    #[test]
+    fn steering_adds_exact_delta_to_stream() {
+        use weightsmithy_core::{Steering, Stream};
+        let m = tiny();
+        // resid_post of layer 1, last token, with and without steering.
+        let base = m.last_token("hello leaves", 1, "resid_post").unwrap();
+        let st = Steering {
+            layer: 1,
+            stream: Stream::ResidPost,
+            vector: vec![1.0; 16],
+            alpha: 0.5,
+        };
+        let tr = m.forward("hello leaves", None, None, &[st]).unwrap();
+        let got = &tr.layers[1].resid_post.data[11 * 16..];
+        assert_eq!(got.len(), 16);
+        for (g, b) in got.iter().zip(base.iter()) {
+            assert!((g - (b + 0.5)).abs() < 1e-4, "got {g}, want {}", b + 0.5);
+        }
+        // Other layers untouched by a layer-1 steer.
+        let l0 = &tr.layers[0].resid_post.data[11 * 16..];
+        let base0 = m.forward("hello leaves", None, None, &[]).unwrap().layers[0].resid_post.data[11 * 16..].to_vec();
+        assert_eq!(l0, &base0[..]);
+    }
+
+    #[test]
+    fn steering_changes_generation_deterministically() {
+        use weightsmithy_core::{Steering, Stream};
+        let m = tiny();
+        let a = m.generate("hello leaves", 4, 0.0, 0, 7, None, &[]).unwrap();
+        let st = || vec![Steering {
+            layer: 1,
+            stream: Stream::ResidPost,
+            vector: vec![2.0; 16],
+            alpha: 1.0,
+        }];
+        let b = m.generate("hello leaves", 4, 0.0, 0, 7, None, &st()).unwrap();
+        let c = m.generate("hello leaves", 4, 0.0, 0, 7, None, &st()).unwrap();
+        assert_ne!(a.tokens, b.tokens, "steering must change generation");
+        assert_eq!(b.tokens, c.tokens, "steering must be deterministic");
+        assert_eq!(b.trace.len(), b.tokens.len());
+    }
+
+    #[test]
+    fn steering_rejects_bad_stream_and_dim() {
+        use weightsmithy_core::{Steering, Stream};
+        let m = tiny();
+        // Wrong dim for a dim-16 stream.
+        let bad = vec![Steering { layer: 0, stream: Stream::ResidPost, vector: vec![1.0; 4], alpha: 1.0 }];
+        assert!(m.forward("hi", None, None, &bad).is_err());
+        // Unknown stream names fail at parse, not silently ignored.
+        assert!("attn_out".parse::<Stream>().is_err());
+        assert_eq!("resid_mid".parse::<Stream>().unwrap(), Stream::ResidMid);
     }
 
     #[test]
@@ -1128,11 +1224,12 @@ mod tests {
     }
 
     #[test]
-    fn nll_is_finite_and_counts() {        let m = tiny();
-        let (nll, n) = m.nll(&[1, 2, 3]).unwrap();
+    fn nll_is_finite_and_counts() {
+        let m = tiny();
+        let (nll, n) = m.nll(&[1, 2, 3], &[]).unwrap();
         assert_eq!(n, 2);
         assert!(nll.is_finite() && nll >= 0.0);
-        assert!(m.nll(&[1]).is_err());
+        assert!(m.nll(&[1], &[]).is_err());
     }
 
     #[test]

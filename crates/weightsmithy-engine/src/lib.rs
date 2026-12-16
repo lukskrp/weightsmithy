@@ -87,6 +87,8 @@ pub struct TinyWrappedEngine {
     /// Currently patched weights.
     live: HashMap<String, Vec<f32>>,
     modes: Vec<ModeFile>,
+    /// Runtime steering extracted from modes (applied per forward, not baked).
+    steering: Vec<weightsmithy_core::Steering>,
     last_activations: HashMap<String, Vec<f32>>,
     proj_tensor: String,
     bias_tensor: String,
@@ -152,6 +154,7 @@ impl TinyWrappedEngine {
         let mut live = base_weights.clone();
         let log = apply_stack(&mut live, modes)?;
         let _ = log; // load-time conflicts are reported via switch_modes; load keeps last-wins silently
+        let steering = weightsmithy_core::extract_steering(modes)?;
         Ok(Self {
             base_id,
             source: model.display().to_string(),
@@ -159,6 +162,7 @@ impl TinyWrappedEngine {
             shapes,
             live,
             modes: modes.to_vec(),
+            steering,
             last_activations: HashMap::new(),
             proj_tensor: proj,
             bias_tensor: bias,
@@ -172,12 +176,20 @@ impl TinyWrappedEngine {
         // trace, not a hand-rolled echo. Input embedding stays deterministic:
         // x = [len(prompt), byte_sum % 16] (dim 2, matches tiny fixture).
         let (x0, x1) = embed(prompt);
-        let hidden = candle_hidden(
+        let mut hidden = candle_hidden(
             &self.live[&self.proj_tensor],
             &self.shapes[&self.proj_tensor],
             [x0, x1],
         )
         .expect("candle forward on tiny projection");
+        // Runtime steering: add matching-dim vectors (toy has one hidden stream).
+        for s in &self.steering {
+            if s.vector.len() == hidden.len() {
+                for (h, v) in hidden.iter_mut().zip(s.vector.iter()) {
+                    *h += s.alpha * *v;
+                }
+            }
+        }
         let bias = &self.live[&self.bias_tensor];
         let r = self.shapes[&self.proj_tensor][0].min(2).max(1);
         let n = bias.len().max(1).min(16);
@@ -255,6 +267,7 @@ impl InferenceEngine for TinyWrappedEngine {
         self.live = self.base_weights.clone();
         let log = apply_stack(&mut self.live, modes)?;
         self.modes = modes.to_vec();
+        self.steering = weightsmithy_core::extract_steering(modes)?;
         self.last_activations.clear(); // KV-cache analogue
         Ok(log)
     }

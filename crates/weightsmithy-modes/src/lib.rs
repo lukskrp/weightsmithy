@@ -213,6 +213,31 @@ pub fn verify(
     let mut tensors = Vec::new();
     let mut all_ok = true;
     for p in &mode.patches {
+        // Steer patches name activation streams, not weights: no lookup,
+        // no drift math. What verify checks: the name parses, the vector is
+        // finite, the scale is sane (max |alpha*v| as the "delta").
+        if p.is_steer() {
+            p.validate(0)?;
+            let v = p.vector.as_ref().unwrap();
+            let max_d = v.iter().fold(0.0f32, |a, &x| a.max((x * p.alpha).abs()));
+            let mut reasons = Vec::new();
+            if max_d > budgets.max_abs_delta {
+                reasons.push(format!("max_abs_delta {max_d:.4} > budget {:.4}", budgets.max_abs_delta));
+            }
+            let passed = reasons.is_empty();
+            all_ok &= passed;
+            tensors.push(VerifyTensor {
+                tensor: p.tensor.clone(),
+                numel: v.len(),
+                touched: 0,
+                touched_fraction: 0.0,
+                max_abs_delta: max_d,
+                norm_drift: 0.0,
+                passed,
+                reasons,
+            });
+            continue;
+        }
         let (shape, base) = weights.get(&p.tensor).ok_or_else(|| {
             anyhow::anyhow!("mode '{}': tensor '{}' not in base", mode.name, p.tensor)
         })?;
@@ -237,8 +262,11 @@ pub fn verify(
                 max_d = a;
             }
         }
-        let norm_drift = if sum_sq_base < 1e-18 {
-            if sum_sq_delta > 1e-18 { f32::INFINITY } else { 0.0 }
+        let norm_drift = if sum_sq_delta < 1e-18 {
+            // No (measurable) change: no drift, even against a zero base.
+            0.0
+        } else if sum_sq_base < 1e-18 {
+            f32::INFINITY
         } else {
             (sum_sq_delta.sqrt() / sum_sq_base.sqrt()) as f32
         };
@@ -359,6 +387,30 @@ mod tests {
             patches: vec![TensorPatch::lora("w", 1, 1.0, vec![10.0, 10.0], vec![10.0, 10.0])],
             fidelity: None,
         };
+        let rep2 = verify(&big, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
+        assert!(!rep2.passed);
+    }
+
+    #[test]
+    fn verify_steer_skips_weights_but_checks_magnitude() {
+        use weightsmithy_core::TensorPatch;
+        // No weight named blocks.* exists — verify must not require one.
+        let mode = ModeFile {
+            name: "s".into(),
+            base_sha256: "sha256:abc".into(),
+            format_version: 2,
+            patches: vec![TensorPatch::steer("blocks.3.resid_post", vec![0.1; 16], 1.0, None)],
+            fidelity: None,
+        };
+        let w = HashMap::new(); // empty base: steer needs no weights
+        let rep = verify(&mode, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
+        assert!(rep.passed, "{:?}", rep.tensors[0].reasons);
+        assert_eq!(rep.tensors[0].numel, 16);
+        assert_eq!(rep.tensors[0].touched, 0);
+        // Oversized steering fails the magnitude budget like any other patch.
+        let mut big = mode.clone();
+        big.name = "big".into();
+        big.patches = vec![TensorPatch::steer("blocks.0.resid_pre", vec![100.0; 8], 1.0, None)];
         let rep2 = verify(&big, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
         assert!(!rep2.passed);
     }

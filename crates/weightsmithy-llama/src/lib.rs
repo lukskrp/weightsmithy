@@ -165,7 +165,8 @@ fn requantize(weights: &[f32], dtype: GgmlDType, tensor: &str) -> Result<Vec<u8>
     Ok(q.data().context("reading requantized bytes")?.into_owned())
 }
 
-/// Dequantize one GGUF tensor from raw file bytes to f32 (F32/F16 only).
+/// Dequantize one GGUF tensor from raw file bytes to f32 (any dtype candle
+/// can read). Used for K-quant patching and adapter-free inspection.
 fn dequant_tensor(content: &Content, bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     use candle_core::Device;
     let mut cursor = std::io::Cursor::new(bytes);
@@ -181,6 +182,232 @@ fn dequant_tensor(content: &Content, bytes: &[u8], name: &str) -> Result<Vec<f32
         .context("flattening tensor")?
         .to_vec1::<f32>()
         .context("reading f32 data")
+}
+
+/// Map a base tensor name to the GGUF name llama.cpp expects in adapter files.
+/// HF Llama names (`model.layers.{i}.*`) map to GGUF names (`blk.{i}.*`);
+/// anything else passes through unchanged (works when modes were baked
+/// against a GGUF base, and fails loudly inside llama.cpp otherwise).
+pub fn gguf_adapter_name(name: &str) -> String {
+    // model.layers.{i}.self_attn.{q,k,v,o}_proj.weight -> blk.{i}.attn_{q,k,v,output}.weight
+    if let Some(rest) = name.strip_prefix("model.layers.") {
+        let mut it = rest.splitn(2, '.');
+        if let (Some(idx), Some(tail)) = (it.next(), it.next()) {
+            let mapped = match tail {
+                "self_attn.q_proj.weight" => Some(format!("blk.{idx}.attn_q.weight")),
+                "self_attn.k_proj.weight" => Some(format!("blk.{idx}.attn_k.weight")),
+                "self_attn.v_proj.weight" => Some(format!("blk.{idx}.attn_v.weight")),
+                "self_attn.o_proj.weight" => Some(format!("blk.{idx}.attn_output.weight")),
+                "mlp.gate_proj.weight" => Some(format!("blk.{idx}.ffn_gate.weight")),
+                "mlp.up_proj.weight" => Some(format!("blk.{idx}.ffn_up.weight")),
+                "mlp.down_proj.weight" => Some(format!("blk.{idx}.ffn_down.weight")),
+                "input_layernorm.weight" => Some(format!("blk.{idx}.attn_norm.weight")),
+                "post_attention_layernorm.weight" => Some(format!("blk.{idx}.ffn_norm.weight")),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                return m;
+            }
+        }
+    }
+    if name == "model.embed_tokens.weight" {
+        return "token_embd.weight".to_string();
+    }
+    if name == "model.norm.weight" {
+        return "output_norm.weight".to_string();
+    }
+    if name == "lm_head.weight" {
+        return "output.weight".to_string();
+    }
+    name.to_string()
+}
+
+/// Read `general.architecture` from a GGUF file (needed for adapter metadata).
+pub fn gguf_arch(model: &Path) -> Result<String> {
+    use candle_core::quantized::gguf_file::Value;
+    let bytes = std::fs::read(model).with_context(|| format!("reading {}", model.display()))?;
+    let mut cursor = std::io::Cursor::new(&bytes);
+    let content = Content::read(&mut cursor)
+        .with_context(|| format!("parsing GGUF {}", model.display()))?;
+    match content.metadata.get("general.architecture") {
+        Some(Value::String(s)) => Ok(s.clone()),
+        other => anyhow::bail!(
+            "base GGUF has no string general.architecture (got {other:?}); can't build a matching adapter"
+        ),
+    }
+}
+
+/// Routing decision for a mode set on the llama backend.
+/// - Pristine: no patches at all — load the base directly.
+/// - Adapter: every patch is LoRA — load the base pristine and apply a
+///   runtime LoRA adapter instead (no GB rewrite, no model reload on switch).
+/// - BytePatch: anything else — full temp-copy rematerialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlamaRoute {
+    Pristine,
+    Adapter,
+    BytePatch,
+}
+
+pub fn llama_route(modes: &[ModeFile]) -> LlamaRoute {
+    let mut any = false;
+    for m in modes {
+        for p in &m.patches {
+            any = true;
+            if p.kind != weightsmithy_core::PatchKind::Lora {
+                return LlamaRoute::BytePatch;
+            }
+        }
+    }
+    if any {
+        LlamaRoute::Adapter
+    } else {
+        LlamaRoute::Pristine
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdapterTensor {
+    pub base: String,
+    pub rank: usize,
+}
+
+/// Write a runtime LoRA adapter GGUF for llama.cpp (`general.type = "adapter"`).
+/// `arch` must match the base model (read it with [`gguf_arch`]).
+/// Per-patch alphas are folded into B (`B' = (alpha/rank) * B`) and the file
+/// alpha is 1.0, so the engine always applies with runtime scale 1.0 and the
+/// math matches `materialize_deltas` exactly. A/B keep HF (r,in)/(out,r) order;
+/// the writer emits file dims [in,r] / [r,out] as llama.cpp expects
+/// (candle writes dims reversed, which is exactly the GGUF file order here).
+/// Returns the written tensor base names.
+pub fn write_lora_adapter(
+    patches: &[&TensorPatch],
+    arch: &str,
+    out: &Path,
+) -> Result<Vec<AdapterTensor>> {
+    use candle_core::quantized::gguf_file::{self, Value};
+    use candle_core::quantized::{GgmlDType, QTensor};
+    use candle_core::{Device, Tensor};
+    if patches.is_empty() {
+        anyhow::bail!("no LoRA patches to write");
+    }
+    let dev = Device::Cpu;
+    // Owned storage so the &[(&str, &QTensor)] borrows live through write().
+    let mut owned: Vec<(String, QTensor)> = Vec::new();
+    let mut report = Vec::new();
+    for p in patches {
+        let l = p.lora.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("adapter writer: tensor '{}' has no LoRA payload", p.tensor)
+        })?;
+        if l.rank == 0 || !l.alpha.is_finite() {
+            anyhow::bail!("adapter writer: tensor '{}' has degenerate rank/alpha", p.tensor);
+        }
+        let inn = l.a.len() / l.rank;
+        let outn = l.b.len() / l.rank;
+        if l.a.len() % l.rank != 0 || l.b.len() % l.rank != 0 || inn * outn == 0 {
+            anyhow::bail!("adapter writer: tensor '{}' has ragged LoRA factors", p.tensor);
+        }
+        let base = gguf_adapter_name(&p.tensor);
+        // Fold (alpha/rank) into B so file alpha stays 1.0.
+        let scale = (l.alpha as f64) / (l.rank as f64);
+        let b_scaled: Vec<f32> = l.b.iter().map(|x| (*x as f64 * scale) as f32).collect();
+        let a_t = Tensor::from_vec(l.a.clone(), (l.rank, inn), &dev)
+            .with_context(|| format!("adapter writer: A for '{base}'"))?;
+        let b_t = Tensor::from_vec(b_scaled, (outn, l.rank), &dev)
+            .with_context(|| format!("adapter writer: B for '{base}'"))?;
+        let qa = QTensor::quantize(&a_t, GgmlDType::F32)
+            .with_context(|| format!("adapter writer: quantizing A for '{base}'"))?;
+        let qb = QTensor::quantize(&b_t, GgmlDType::F32)
+            .with_context(|| format!("adapter writer: quantizing B for '{base}'"))?;
+        owned.push((format!("{base}.lora_a"), qa));
+        owned.push((format!("{base}.lora_b"), qb));
+        report.push(AdapterTensor { base, rank: l.rank });
+    }
+    // gguf_file::write borrows (&str, &QTensor) pairs straight from `owned`.
+    let refs: Vec<(&str, &QTensor)> = owned.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let arch_s = Value::String(arch.to_string());
+    let typ = Value::String("adapter".to_string());
+    let atype = Value::String("lora".to_string());
+    let alpha = Value::F32(1.0);
+    let mut f =
+        std::fs::File::create(out).with_context(|| format!("writing {}", out.display()))?;
+    gguf_file::write(
+        &mut f,
+        &[
+            ("general.type", &typ),
+            ("general.architecture", &arch_s),
+            ("adapter.type", &atype),
+            ("adapter.lora.alpha", &alpha),
+        ],
+        &refs,
+    )
+    .context("writing adapter GGUF")?;
+    Ok(report)
+}
+
+/// Shared prelude for load/reload: base id + per-mode validation +
+/// steer ban (no activation hooks in this backend).
+fn check_modes(gguf: &Path, modes: &[ModeFile]) -> Result<String> {
+    let base_id = format!("sha256:{}", sha256_file(gguf)?);
+    for m in modes {
+        weightsmithy_modes::verify_base(m, &base_id)?;
+        m.validate_format()?;
+    }
+    if modes.iter().flat_map(|m| &m.patches).any(|p| p.is_steer()) {
+        anyhow::bail!(
+            "llama backend cannot apply runtime steering (no activation hooks in llama.cpp); use the candle backend (--backend candle)"
+        );
+    }
+    Ok(base_id)
+}
+
+/// Collect LoRA patches across modes in order, last-wins per tensor,
+/// with a conflict log mirroring `apply_stack`.
+fn collect_lora<'a>(modes: &'a [ModeFile]) -> (Vec<&'a TensorPatch>, Vec<String>) {
+    use std::collections::{BTreeMap, HashSet};
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut order: Vec<&'a TensorPatch> = Vec::new();
+    let mut by_tensor: BTreeMap<String, usize> = BTreeMap::new();
+    let mut log = Vec::new();
+    for m in modes {
+        for p in &m.patches {
+            if p.kind != weightsmithy_core::PatchKind::Lora {
+                continue;
+            }
+            if !seen.insert(p.tensor.clone()) {
+                log.push(format!(
+                    "lora tensor '{}' overwritten by later mode '{}'",
+                    p.tensor, m.name
+                ));
+                if let Some(&idx) = by_tensor.get(&p.tensor) {
+                    order[idx] = p;
+                    continue;
+                }
+            }
+            by_tensor.insert(p.tensor.clone(), order.len());
+            order.push(p);
+        }
+    }
+    (order, log)
+}
+
+/// Content-addressed adapter file for a mode set.
+fn adapter_path(base_id: &str, modes: &[ModeFile]) -> PathBuf {
+    let mut tag = base_id.to_string();
+    for m in modes {
+        tag.push('|');
+        tag.push_str(&m.name);
+        tag.push(':');
+        tag.push_str(&serde_json::to_string(&m.patches).unwrap_or_default());
+    }
+    // Include the crate version so format changes don't collide with stale files.
+    tag.push_str("|weightsmithy-llama-adapter-v1");
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in tag.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    std::env::temp_dir().join(format!("weightsmithy-llama-adapter-{h:016x}.gguf"))
 }
 
 // ---------------------------------------------------------------------------
@@ -200,8 +427,12 @@ pub struct LlamaEngine {
     base_id: String,
     source: String,
     modes: Vec<ModeFile>,
-    /// Temp patched copy; `None` means the pristine base is loaded directly.
+    /// Temp patched copy (byte-patch route); `None` = pristine base loaded.
     tmp: Option<PathBuf>,
+    /// Runtime LoRA adapter (adapter route: no model copy, no reload on switch).
+    adapter: Option<llama_cpp_2::model::LlamaLoraAdapter>,
+    /// Adapter GGUF on disk (llama reads it at init; kept alive while in use).
+    adapter_tmp: Option<PathBuf>,
     backend: llama_cpp_2::llama_backend::LlamaBackend,
     model: llama_cpp_2::model::LlamaModel,
     n_ctx: u32,
@@ -210,9 +441,9 @@ pub struct LlamaEngine {
 
 impl Drop for LlamaEngine {
     fn drop(&mut self) {
-        // Best-effort temp cleanup; a stale copy is harmless (content-addressed name).
-        if let Some(tmp) = &self.tmp {
-            let _ = std::fs::remove_file(tmp);
+        // Best-effort temp cleanup; stale copies are harmless (content-addressed names).
+        for t in [&self.tmp, &self.adapter_tmp].into_iter().flatten() {
+            let _ = std::fs::remove_file(t);
         }
     }
 }
@@ -260,27 +491,67 @@ impl weightsmithy_engine::InferenceEngine for LlamaEngine {
 }
 
 impl LlamaEngine {
-    /// Load a GGUF model, applying modes to a temp byte-copy before first inference.
-    /// Sparse, direction, and LoRA patches apply (dense ones materialize first;
-    /// quantized tensors go through dequant→patch→requant). Steer-add patches
-    /// are refused here — they need activation hooks, i.e. the candle backend.
+    /// Load a GGUF model and apply modes.
+    /// - No patches: pristine base, no temp files.
+    /// - LoRA-only modes: pristine base + a runtime LoRA adapter (small temp
+    ///   file, no GB rewrite, no model reload on later switches).
+    /// - Anything else: temp byte-copy with all patches materialized in.
+    /// Steer-add patches are refused (no activation hooks in llama.cpp).
     pub fn load(gguf: &Path, modes: &[ModeFile], seed: u64, n_ctx: u32) -> Result<Self> {
         use llama_cpp_2::llama_backend::LlamaBackend;
         use llama_cpp_2::model::LlamaModel;
         use llama_cpp_2::model::params::LlamaModelParams;
-        let (base_id, source, tmp) = materialize(gguf, modes)?;
+        let base_id = check_modes(gguf, modes)?;
         let mut backend =
             LlamaBackend::init().map_err(|e| anyhow::anyhow!("llama backend init: {e:?}"))?;
         backend.void_logs();
         let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
-        let load_path = tmp.as_deref().unwrap_or(gguf);
-        let model = LlamaModel::load_from_file(&backend, load_path, &model_params)
-            .map_err(|e| anyhow::anyhow!("llama model load {}: {e:?}", load_path.display()))?;
+        let load_pristine = |backend: &LlamaBackend| {
+            LlamaModel::load_from_file(backend, gguf, &model_params)
+                .map_err(|e| anyhow::anyhow!("llama model load {}: {e:?}", gguf.display()))
+        };
+        let (tmp, adapter_tmp): (Option<PathBuf>, Option<PathBuf>) = match llama_route(modes) {
+            LlamaRoute::Pristine => (None, None),
+            LlamaRoute::Adapter => {
+                let (loras, _) = collect_lora(modes);
+                let atmp = adapter_path(&base_id, modes);
+                if !atmp.exists() {
+                    let arch = gguf_arch(gguf)?;
+                    write_lora_adapter(&loras, &arch, &atmp)?;
+                }
+                eprintln!(
+                    "weightsmithy: using runtime LoRA adapter ({} patches, no model copy)",
+                    loras.len()
+                );
+                (None, Some(atmp))
+            }
+            LlamaRoute::BytePatch => {
+                let (_, _, tmp) = materialize(gguf, modes)?;
+                (tmp, None)
+            }
+        };
+        // NOTE: adapter init needs &mut model, so load the model mutably first.
+        let mut model = match &tmp {
+            Some(p) => LlamaModel::load_from_file(&backend, p, &model_params)
+                .map_err(|e| anyhow::anyhow!("llama model load {}: {e:?}", p.display()))?,
+            None => load_pristine(&backend)?,
+        };
+        let adapter = match adapter_tmp {
+            Some(ref atmp) => {
+                let ad = model
+                    .lora_adapter_init(atmp)
+                    .map_err(|e| anyhow::anyhow!("llama adapter init {}: {e:?}", atmp.display()))?;
+                Some(ad)
+            }
+            None => None,
+        };
         Ok(Self {
             base_id,
-            source,
+            source: gguf.display().to_string(),
             modes: modes.to_vec(),
             tmp,
+            adapter,
+            adapter_tmp,
             backend,
             model,
             n_ctx,
@@ -300,48 +571,107 @@ impl LlamaEngine {
         &self.source
     }
 
-    /// Switch modes: re-materialize the temp copy and reload the model in
-    /// place. Slower than the candle path (full reload); the old temp copy
-    /// is removed only after the new model loads.
+    /// Switch modes without re-reading the base where possible:
+    /// - Adapter -> adapter: write the new adapter file (if new), init it,
+    ///   swap it in. No model reload, no GB rewrite.
+    /// - Anything involving the byte path: fall back to full rematerialize +
+    ///   reload (temp copy replaced only after the new model loads).
+    /// Returns a conflict log (later wins).
     pub fn reload(&mut self, modes: &[ModeFile]) -> Result<Vec<String>> {
         use llama_cpp_2::model::LlamaModel;
         use llama_cpp_2::model::params::LlamaModelParams;
         let source = PathBuf::from(&self.source);
-        let (base_id, _, tmp) = materialize(&source, modes)?;
-        if tmp != self.tmp {
-            let load_path = tmp.clone().unwrap_or_else(|| source.clone());
-            let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
-            let model = LlamaModel::load_from_file(&self.backend, &load_path, &model_params)
-                .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", load_path.display()))?;
-            let old_tmp = std::mem::replace(&mut self.tmp, tmp);
-            self.model = model;
-            if let Some(old) = old_tmp {
-                let _ = std::fs::remove_file(&old);
-            }
-        }
-        self.base_id = base_id;
-        self.modes = modes.to_vec();
-        // Conflict log: same last-wins semantics as the in-memory path.
-        let mut seen = std::collections::HashSet::new();
+        let base_id = check_modes(&source, modes)?;
         let mut log = Vec::new();
-        for m in modes {
-            for p in &m.patches {
-                for idx in p.indices.iter().chain(p.zeroed.iter()) {
-                    if !seen.insert((p.tensor.clone(), *idx)) {
-                        log.push(format!(
-                            "{}: index {idx} overwritten by later mode '{}'",
-                            p.tensor, m.name
-                        ));
+        match llama_route(modes) {
+            LlamaRoute::Adapter => {
+                let (loras, conflicts) = collect_lora(modes);
+                log.extend(conflicts);
+                let atmp = adapter_path(&base_id, modes);
+                // A byte-patched model can't host an adapter switch: go pristine first.
+                if let Some(old_tmp) = self.tmp.take() {
+                    let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    self.model = LlamaModel::load_from_file(&self.backend, &source, &model_params)
+                        .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", source.display()))?;
+                    let _ = std::fs::remove_file(&old_tmp);
+                }
+                let need_new =
+                    self.adapter.is_none() || self.adapter_tmp.as_ref() != Some(&atmp);
+                if need_new {
+                    if !atmp.exists() {
+                        let arch = gguf_arch(&source)?;
+                        write_lora_adapter(&loras, &arch, &atmp)?;
+                    }
+                    eprintln!(
+                        "weightsmithy: switching LoRA adapter in place (no model reload, no base rewrite)"
+                    );
+                    let new_ad = self.model.lora_adapter_init(&atmp).map_err(|e| {
+                        anyhow::anyhow!("llama adapter init {}: {e:?}", atmp.display())
+                    })?;
+                    if let Some(old) = std::mem::replace(&mut self.adapter_tmp, Some(atmp)) {
+                        // Don't delete the file we just adopted.
+                        if Some(&old) != self.adapter_tmp.as_ref() {
+                            let _ = std::fs::remove_file(&old);
+                        }
+                    }
+                    self.adapter = Some(new_ad);
+                }
+            }
+            LlamaRoute::Pristine => {
+                if let Some(old) = self.adapter_tmp.take() {
+                    let _ = std::fs::remove_file(old);
+                }
+                self.adapter = None;
+                if let Some(old_tmp) = self.tmp.take() {
+                    let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    self.model = LlamaModel::load_from_file(&self.backend, &source, &model_params)
+                        .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", source.display()))?;
+                    let _ = std::fs::remove_file(&old_tmp);
+                }
+            }
+            LlamaRoute::BytePatch => {
+                if let Some(old) = self.adapter_tmp.take() {
+                    let _ = std::fs::remove_file(old);
+                }
+                self.adapter = None;
+                let (_, _, tmp) = materialize(&source, modes)?;
+                if tmp != self.tmp {
+                    let load_path = tmp.clone().unwrap_or_else(|| source.clone());
+                    let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    let model = LlamaModel::load_from_file(&self.backend, &load_path, &model_params)
+                        .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", load_path.display()))?;
+                    let old_tmp = std::mem::replace(&mut self.tmp, tmp);
+                    self.model = model;
+                    if let Some(old) = old_tmp {
+                        let _ = std::fs::remove_file(&old);
+                    }
+                }
+                // Conflict log: same last-wins semantics as the in-memory path.
+                let mut seen = std::collections::HashSet::new();
+                for m in modes {
+                    for p in &m.patches {
+                        for idx in p.indices.iter().chain(p.zeroed.iter()) {
+                            if !seen.insert((p.tensor.clone(), *idx)) {
+                                log.push(format!(
+                                    "{}: index {idx} overwritten by later mode '{}'",
+                                    p.tensor, m.name
+                                ));
+                            }
+                        }
                     }
                 }
             }
         }
+        self.base_id = base_id;
+        self.modes = modes.to_vec();
         Ok(log)
     }
 
-    /// Greedy (temp <= 0) or temperature generation. Fresh context per call;
-    /// the patched weights live in the temp file, so no reload is needed.
-    pub fn generate(&self, prompt: &str, max_tokens: usize, temperature: f32) -> Result<LlamaGenOutput> {
+    /// Greedy (temp <= 0) or temperature generation. Fresh context per call.
+    /// Byte-patched weights live in the temp file, so no reload is needed;
+    /// LoRA adapters are (re-)applied to each fresh context (scale 1.0 —
+    /// per-patch alpha was folded into B at write time).
+    pub fn generate(&mut self, prompt: &str, max_tokens: usize, temperature: f32) -> Result<LlamaGenOutput> {
         use llama_cpp_2::context::params::LlamaContextParams;
         use llama_cpp_2::llama_batch::LlamaBatch;
         use llama_cpp_2::sampling::LlamaSampler;
@@ -353,6 +683,10 @@ impl LlamaEngine {
             .model
             .new_context(&self.backend, ctx_params)
             .map_err(|e| anyhow::anyhow!("llama context: {e:?}"))?;
+        if let Some(ad) = self.adapter.as_mut() {
+            ctx.lora_adapter_set(ad, 1.0)
+                .map_err(|e| anyhow::anyhow!("llama adapter set: {e:?}"))?;
+        }
         let vocab = self.model.vocab();
         let tokens = vocab.tokenize(prompt.as_bytes(), true, false);
         if tokens.is_empty() {
@@ -407,17 +741,7 @@ impl LlamaEngine {
 /// identical base+modes reuse the existing copy. No patches means no copy —
 /// the pristine base loads directly.
 fn materialize(gguf: &Path, modes: &[ModeFile]) -> Result<(String, String, Option<PathBuf>)> {
-    let base_id = format!("sha256:{}", sha256_file(gguf)?);
-    for m in modes {
-        weightsmithy_modes::verify_base(m, &base_id)?;
-        m.validate_format()?;
-    }
-    if modes.iter().flat_map(|m| &m.patches).any(|p| p.is_steer()) {
-        anyhow::bail!(
-            "llama backend cannot apply runtime steering (no activation hooks in llama.cpp); \
-             use the candle backend (`--backend candle`) for steer-add modes"
-        );
-    }
+    let base_id = check_modes(gguf, modes)?;
     if modes.iter().all(|m| m.patches.is_empty()) {
         return Ok((base_id, gguf.display().to_string(), None));
     }
@@ -598,4 +922,138 @@ mod tests {
         assert_eq!(weightsmithy_loader_gguf_stub(&out), vec![5.0, 8.0, 3.0, 4.0]);
     }
 
+    #[test]
+    fn gguf_adapter_name_maps_llama_names() {
+        assert_eq!(
+            gguf_adapter_name("model.layers.5.self_attn.q_proj.weight"),
+            "blk.5.attn_q.weight"
+        );
+        assert_eq!(
+            gguf_adapter_name("model.layers.0.mlp.down_proj.weight"),
+            "blk.0.ffn_down.weight"
+        );
+        assert_eq!(
+            gguf_adapter_name("model.layers.12.post_attention_layernorm.weight"),
+            "blk.12.ffn_norm.weight"
+        );
+        assert_eq!(gguf_adapter_name("model.embed_tokens.weight"), "token_embd.weight");
+        assert_eq!(gguf_adapter_name("model.norm.weight"), "output_norm.weight");
+        assert_eq!(gguf_adapter_name("lm_head.weight"), "output.weight");
+        // Passthrough for already-GGUF or unknown names (llama errors loudly if wrong).
+        assert_eq!(gguf_adapter_name("blk.3.attn_k.weight"), "blk.3.attn_k.weight");
+        assert_eq!(gguf_adapter_name("other.weight"), "other.weight");
+    }
+
+    #[test]
+    fn llama_route_picks_fast_path() {
+        use weightsmithy_core::{ModeFile, TensorPatch};
+        let empty: Vec<ModeFile> = vec![];
+        assert!(matches!(llama_route(&empty), LlamaRoute::Pristine));
+        let lora_only = vec![ModeFile {
+            name: "l".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            fidelity: None,
+            patches: vec![
+                TensorPatch::lora("a", 2, 16.0, vec![0.5; 8], vec![0.5; 8]),
+                TensorPatch::lora("b", 1, 1.0, vec![0.5; 4], vec![0.5; 4]),
+            ],
+        }];
+        assert!(matches!(llama_route(&lora_only), LlamaRoute::Adapter));
+        let mixed = vec![ModeFile {
+            name: "m".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            fidelity: None,
+            patches: vec![
+                TensorPatch::lora("a", 2, 16.0, vec![0.5; 8], vec![0.5; 8]),
+                TensorPatch::sparse("c", vec![0], vec![0.1], vec![]),
+            ],
+        }];
+        assert!(matches!(llama_route(&mixed), LlamaRoute::BytePatch));
+        let sparse = vec![ModeFile {
+            name: "s".into(),
+            base_sha256: "x".into(),
+            format_version: 1,
+            fidelity: None,
+            patches: vec![TensorPatch::sparse("c", vec![0], vec![0.1], vec![])],
+        }];
+        assert!(matches!(llama_route(&sparse), LlamaRoute::BytePatch));
+    }
+
+    #[test]
+    fn adapter_roundtrip_keeps_math() {
+        use weightsmithy_core::TensorPatch;
+        // HF-named LoRA patch, rank 2 on a 4x3 matrix (in=3, out=4).
+        let a = vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]; // I_2 rows padded: [[1,0,0],[0,1,0]]
+        let b = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]; // 4x2
+        let p = TensorPatch::lora("model.layers.0.mlp.down_proj.weight", 2, 4.0, a.clone(), b.clone());
+        let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("adap.gguf");
+        let rep = write_lora_adapter(&[&p], "llama", &out).unwrap();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].base, "blk.0.ffn_down.weight");
+        assert_eq!(rep[0].rank, 2);
+        // Read back: names, shapes, metadata, values.
+        let f = std::fs::File::open(&out).unwrap();
+        let content = candle_core::quantized::gguf_file::Content::read(
+            &mut std::io::BufReader::new(&f),
+        )
+        .unwrap();
+        use candle_core::quantized::gguf_file::Value;
+        let str_meta = |key: &str| match content.metadata.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("metadata {key} missing or not a string: {other:?}"),
+        };
+        assert_eq!(str_meta("general.type"), "adapter");
+        assert_eq!(str_meta("general.architecture"), "llama");
+        assert_eq!(str_meta("adapter.type"), "lora");
+        match content.metadata.get("adapter.lora.alpha") {
+            Some(Value::F32(v)) => assert_eq!(*v, 1.0),
+            other => panic!("adapter.lora.alpha wrong: {other:?}"),
+        }
+        let a_info = &content.tensor_infos["blk.0.ffn_down.weight.lora_a"];
+        let b_info = &content.tensor_infos["blk.0.ffn_down.weight.lora_b"];
+        // Candle presents logical shapes (file order is reversed on disk):
+        // A (r=2, in=3), B (out=4, r=2). On disk that's [in, r] / [r, out],
+        // which is exactly what llama.cpp expects (ne[0] = contracting dim).
+        assert_eq!(a_info.shape.dims(), &[2, 3]);
+        assert_eq!(b_info.shape.dims(), &[4, 2]);
+        // B was prescaled by alpha/rank = 2: values doubled.
+        let qa = read_named(&out, "blk.0.ffn_down.weight.lora_a");
+        let qb = read_named(&out, "blk.0.ffn_down.weight.lora_b");
+        assert_eq!(qa, a);
+        for (got, want) in qb.iter().zip(b.iter()) {
+            assert!((got - 2.0 * want).abs() < 1e-5, "got {got}, want {}", 2.0 * want);
+        }
+    }
+
+    #[test]
+    fn collect_lora_last_wins_with_log() {
+        use weightsmithy_core::{ModeFile, TensorPatch};
+        let m1 = ModeFile {
+            name: "m1".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            fidelity: None,
+            patches: vec![TensorPatch::lora("a", 1, 1.0, vec![1.0], vec![2.0])],
+        };
+        let m2 = ModeFile {
+            name: "m2".into(),
+            base_sha256: "x".into(),
+            format_version: 2,
+            fidelity: None,
+            patches: vec![
+                TensorPatch::lora("a", 1, 1.0, vec![9.0], vec![9.0]),
+                TensorPatch::sparse("b", vec![0], vec![1.0], vec![]),
+            ],
+        };
+        let modes_v = vec![m1, m2];
+        let (loras, log) = collect_lora(&modes_v);
+        assert_eq!(loras.len(), 1);
+        assert_eq!(loras[0].lora.as_ref().unwrap().a, vec![9.0]);
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("m2"));
+    }
 }

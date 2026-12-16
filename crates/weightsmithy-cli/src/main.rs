@@ -767,7 +767,7 @@ fn main() -> Result<()> {
                     for p in &modes {
                         loaded.push(weightsmithy_modes::load(p)?);
                     }
-                    let eng = weightsmithy_llama::LlamaEngine::load(&model, &loaded, seed, 2048)?;
+                    let mut eng = weightsmithy_llama::LlamaEngine::load(&model, &loaded, seed, 2048)?;
                     let out = eng.generate(&prompt, max_tokens, temperature)?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     return Ok(());

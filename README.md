@@ -240,6 +240,11 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 # same Q8_0 GGUF, greedy both backends — first 10 tokens identical, then natural kernel drift
 ./target/debug/weightsmithy generate-real --model data/pretrained/smollm2-135M/model-q8_0.gguf --config ... --tokenizer ... --prompt "The capital of France is" --max-tokens 16
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-q8_0.gguf --prompt "The capital of France is" --max-tokens 16
+# no-reload switching: LoRA-only modes apply as a runtime adapter (KB file, no model rewrite).
+# generate-real prints "using runtime LoRA adapter" and applies it per fresh context;
+# byte-for-byte identical tokens to the rematerialized path on the same edit:
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model-f16.gguf data/real-dir.layer5.json --tensor blk.5.ffn_down.weight --alpha 1.0 --as-lora --name terse-lora-f16 data/real-terse-lora-f16.json
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-lora-f16.json
 # K-quant boundary LIFTED: direction/LoRA/sparse modes apply to quantized tensors via
 # dequantize→patch→requant (see M3 section above for the late-diverging proof); the
 # verify norm-drift gate is the guard — measure, don't assume

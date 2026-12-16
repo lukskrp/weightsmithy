@@ -399,6 +399,12 @@ impl TensorPatch {
                 }
             }
             PatchKind::Lora => {
+                if has_expert_suffix(&self.tensor) {
+                    anyhow::bail!(
+                        "patch for '{}': per-expert addressing needs F1 slicing (not yet implemented)",
+                        self.tensor
+                    );
+                }
                 if !self.indices.is_empty()
                     || !self.deltas.is_empty()
                     || !self.zeroed.is_empty()
@@ -429,9 +435,13 @@ impl TensorPatch {
                 }
                 let inn = l.a.len() / l.rank;
                 let out = l.b.len() / l.rank;
-                if inn == 0 || out == 0 || inn * out != numel {
+                // Dense case: inn*out == numel. Stacked MoE experts (one shared
+                // pair over E experts, e.g. OLMoE `ffn_*_exps`): numel is an
+                // integer multiple E of the per-expert slice. E == 1 is the
+                // dense case, bit-identical to before.
+                if inn == 0 || out == 0 || numel % (inn * out) != 0 {
                     anyhow::bail!(
-                        "patch for '{}': lora shapes (out={out}, in={inn}, rank={}) incompatible with numel {numel}",
+                        "patch for '{}': lora shapes (out={out}, in={inn}, rank={}) incompatible with numel {numel} (dense or E-fold stacked)",
                         self.tensor,
                         l.rank
                     );
@@ -571,8 +581,65 @@ pub fn projection_deltas(weights: &[f32], direction: &[f32], alpha: f32) -> Vec<
     deltas
 }
 
+/// True for F1 per-expert tensor names (`..._exps.weight.E{idx}`).
+/// Shared by the v2 stack logic: whole-stack patches broadcast, per-expert
+/// patches need slicing (F1) and are refused wherever slicing is missing.
+pub fn has_expert_suffix(name: &str) -> bool {
+    if let Some(dot) = name.rfind(".E") {
+        let idx = &name[dot + 2..];
+        if !idx.is_empty() && idx.parse::<usize>().is_ok() {
+            return name[..dot].ends_with("_exps.weight");
+        }
+    }
+    false
+}
+
+/// Locate (inn-dim, out-dim, expert-dim) positions in a 3-D stacked display
+/// shape by value: `dims[pi] == inn`, `dims[po] == out`, `dims[pe] == experts`.
+/// The two files of the same model have been observed with different dim
+/// orders (converter/quantizer-dependent), so positions are matched, never
+/// assumed. Ambiguous layouts (repeated values) fail loudly.
+fn stacked_positions(dims: &[usize], inn: usize, out: usize, experts: usize) -> Result<(usize, usize, usize)> {
+    anyhow::ensure!(
+        dims.len() == 3,
+        "stacked layout {dims:?} is not 3-D (in={inn}, out={out}, experts={experts})"
+    );
+    // Repeated values admit multiple assignments; refuse rather than guess.
+    // (All observed stacks have distinct dims.)
+    anyhow::ensure!(
+        inn != out && inn != experts && out != experts,
+        "stacked layout {dims:?} ambiguous for (in={inn}, out={out}, experts={experts}): repeated values"
+    );
+    let mut pi: Option<usize> = None;
+    let mut po: Option<usize> = None;
+    let mut pe: Option<usize> = None;
+    for (d, &n) in dims.iter().enumerate() {
+        if n == inn && pi.is_none() {
+            pi = Some(d);
+        } else if n == out && po.is_none() {
+            po = Some(d);
+        } else if n == experts && pe.is_none() {
+            pe = Some(d);
+        } else {
+            anyhow::bail!(
+                "stacked layout {:?} ambiguous for (in={inn}, out={out}, experts={experts}): no unique dim assignment",
+                dims
+            );
+        }
+    }
+    match (pi, po, pe) {
+        (Some(pi), Some(po), Some(pe)) => Ok((pi, po, pe)),
+        _ => anyhow::bail!(
+            "stacked layout {:?} incompatible with (in={inn}, out={out}, experts={experts})",
+            dims
+        ),
+    }
+}
+
 /// Dense LoRA deltas for `W` (flat row-major, `numel` entries):
 /// `delta = (alpha/rank) * B @ A` with `A: (rank, in)`, `B: (out, rank)`.
+/// Dense only (`numel == inn * out`); stacked MoE tensors go through
+/// [`lora_deltas_stacked`], which needs the display dims to place the folds.
 pub fn lora_deltas(weights_len: usize, lora: &LoraData) -> Result<Vec<f32>> {
     let r = lora.rank;
     if r == 0 {
@@ -583,7 +650,13 @@ pub fn lora_deltas(weights_len: usize, lora: &LoraData) -> Result<Vec<f32>> {
     }
     let inn = lora.a.len() / r;
     let out = lora.b.len() / r;
-    if inn * out != weights_len {
+    if inn == 0 || out == 0 || weights_len != inn * out {
+        if inn != 0 && out != 0 && weights_len % (inn * out) == 0 {
+            anyhow::bail!(
+                "lora shapes (out={out}, in={inn}, rank={r}) span {n}-fold stacked numel {weights_len}: use lora_deltas_stacked with explicit display dims",
+                n = weights_len / (inn * out)
+            );
+        }
         anyhow::bail!(
             "lora shapes (out={out}, in={inn}, rank={r}) incompatible with numel {weights_len}"
         );
@@ -600,6 +673,79 @@ pub fn lora_deltas(weights_len: usize, lora: &LoraData) -> Result<Vec<f32>> {
         }
     }
     Ok(deltas)
+}
+
+/// Stacked-MoE LoRA deltas: the shared pair's slice delta placed per expert
+/// fold of the flat row-major base, with fold positions derived from the
+/// display `dims` (matched by value via [`stacked_positions`], never assumed:
+/// converter/quantizer output has been observed with different dim orders).
+/// `full[coord] = slice[i*inn+j]` where `coord` puts `e` on the expert dim,
+/// `i` on the dim sized `out`, `j` on the dim sized `inn`. Layout assumption
+/// is behavioral, not proven here — the rank-N adapter-vs-byte proof
+/// (`data/olmoe-exp-proof-*`) is the certificate; if it ever fails, revisit
+/// the position mapping here.
+pub fn lora_deltas_stacked(weights_len: usize, dims: &[usize], lora: &LoraData) -> Result<Vec<f32>> {
+    let r = lora.rank;
+    if r == 0 {
+        anyhow::bail!("lora rank must be > 0");
+    }
+    if lora.a.len() % r != 0 || lora.b.len() % r != 0 {
+        anyhow::bail!("lora payload lens not multiples of rank {r}");
+    }
+    let inn = lora.a.len() / r;
+    let out = lora.b.len() / r;
+    if inn == 0 || out == 0 || weights_len % (inn * out) != 0 {
+        anyhow::bail!(
+            "lora shapes (out={out}, in={inn}, rank={r}) incompatible with numel {weights_len}"
+        );
+    }
+    let experts = weights_len / (inn * out);
+    anyhow::ensure!(experts > 1, "lora_deltas_stacked needs >1 fold (got 1); use lora_deltas");
+    anyhow::ensure!(
+        dims.iter().product::<usize>() == weights_len,
+        "lora_deltas_stacked: display dims {dims:?} product != numel {weights_len}"
+    );
+    let (pi, po, pe) = stacked_positions(dims, inn, out, experts)?;
+    // Row-major strides over display dims.
+    let mut stride = [0usize; 3];
+    stride[2] = 1;
+    stride[1] = dims[2];
+    stride[0] = dims[1] * dims[2];
+    let scale = (lora.alpha as f64) / (r as f64);
+    let mut deltas = vec![0.0f32; weights_len];
+    for i in 0..out {
+        for j in 0..inn {
+            let mut acc = 0.0f64;
+            for k in 0..r {
+                acc += lora.b[i * r + k] as f64 * lora.a[k * inn + j] as f64;
+            }
+            let d = (scale * acc) as f32;
+            for e in 0..experts {
+                let mut coord = [0usize; 3];
+                coord[pi] = j;
+                coord[po] = i;
+                coord[pe] = e;
+                deltas[coord[0] * stride[0] + coord[1] * stride[1] + coord[2] * stride[2]] = d;
+            }
+        }
+    }
+    Ok(deltas)
+}
+
+/// E-fold of a LoRA payload over `weights_len` (1 = dense, >1 = stacked MoE
+/// experts). `None` = ragged payload (validate first). Routing helper for the
+/// shape-aware call sites (verify, GGUF patching): dense folds go through
+/// [`lora_deltas`], stacked folds through [`lora_deltas_stacked`].
+pub fn lora_folds(weights_len: usize, lora: &LoraData) -> Option<usize> {
+    if lora.rank == 0 || lora.a.len() % lora.rank != 0 || lora.b.len() % lora.rank != 0 {
+        return None;
+    }
+    let inn = lora.a.len() / lora.rank;
+    let out = lora.b.len() / lora.rank;
+    if inn == 0 || out == 0 || weights_len % (inn * out) != 0 {
+        return None;
+    }
+    Some(weights_len / (inn * out))
 }
 
 /// Materialize any patch kind into a dense delta vector over `base`.
@@ -636,8 +782,57 @@ pub fn materialize_deltas(base: &[f32], p: &TensorPatch, mode_name: &str) -> Res
             let l = p.lora.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("mode '{mode_name}': lora patch '{}' has no payload", p.tensor)
             })?;
+            if has_expert_suffix(&p.tensor) {
+                anyhow::bail!(
+                    "mode '{mode_name}': per-expert patch '{}' needs F1 slicing (would otherwise broadcast to all experts); use a whole-stack patch",
+                    p.tensor
+                );
+            }
             lora_deltas(base.len(), l)
         }
+    }
+}
+
+/// Materialize any patch kind over a (possibly stacked) base with explicit
+/// display `dims`. Sparse is shape-agnostic; LoRA routes dense vs stacked via
+/// [`lora_folds`]; non-steer direction on stacked tensors is refused (LoRA-only
+/// on experts until designed). Used by the shape-aware call sites (verify,
+/// GGUF byte-patching); the in-memory apply path stays dense-only.
+pub fn materialize_deltas_stacked(
+    base: &[f32],
+    dims: &[usize],
+    p: &TensorPatch,
+    mode_name: &str,
+) -> Result<Vec<f32>> {
+    match p.kind {
+        PatchKind::Sparse | PatchKind::Direction if p.is_steer() => {
+            return materialize_deltas(base, p, mode_name);
+        }
+        PatchKind::Direction => {
+            anyhow::bail!(
+                "mode '{mode_name}': direction patch '{}' on stacked tensors is refused until designed (LoRA-only on experts)",
+                p.tensor
+            );
+        }
+        _ => {}
+    }
+    let l = p.lora.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("mode '{mode_name}': lora patch '{}' has no payload", p.tensor)
+    })?;
+    if has_expert_suffix(&p.tensor) {
+        anyhow::bail!(
+            "mode '{mode_name}': per-expert patch '{}' needs F1 slicing (would otherwise broadcast to all experts); use a whole-stack patch",
+            p.tensor
+        );
+    }
+    match lora_folds(base.len(), l) {
+        Some(1) => lora_deltas(base.len(), l),
+        Some(_) => lora_deltas_stacked(base.len(), dims, l),
+        None => anyhow::bail!(
+            "mode '{mode_name}': lora patch '{}' incompatible with numel {}",
+            p.tensor,
+            base.len()
+        ),
     }
 }
 
@@ -1060,6 +1255,61 @@ mod tests {
         let touched = apply_mode(&mut w, &mode).unwrap();
         assert_eq!(touched, vec![("m".to_string(), 4)]);
         assert_eq!(w["m"], vec![5.0, 6.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn lora_stacked_broadcast_follows_display_dims() {
+        // in=3, out=4, rank 2, alpha 1, E=2 experts.
+        // A rows [1,0,0],[0,1,0]; B rows [1,2],[3,4],[5,6],[7,8].
+        // Slice delta = B@A = [[1,2,0],[3,4,0],[5,6,0],[7,8,0]] (row-major S).
+        let a = vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let b = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let lora = LoraData { rank: 2, alpha: 2.0, a, b };
+        let s = vec![1.0, 2.0, 0.0, 3.0, 4.0, 0.0, 5.0, 6.0, 0.0, 7.0, 8.0, 0.0];
+        assert_eq!(lora_folds(24, &lora), Some(2));
+        assert_eq!(lora_folds(12, &lora), Some(1));
+        assert_eq!(lora_deltas(12, &lora).unwrap(), s);
+        // [in, out, E] order (expert fastest): S[i][j] at flat j*8+i*2+e.
+        let d1 = lora_deltas_stacked(24, &[3, 4, 2], &lora).unwrap();
+        let mut expect = vec![0.0f32; 24];
+        for i in 0..4 {
+            for j in 0..3 {
+                let v = s[i * 3 + j];
+                expect[j * 8 + i * 2] = v;
+                expect[j * 8 + i * 2 + 1] = v;
+            }
+        }
+        assert_eq!(d1, expect);
+        // [E, out, in] order (expert slowest): full[e*12 + k] = S[k].
+        let d2 = lora_deltas_stacked(24, &[2, 4, 3], &lora).unwrap();
+        let mut expect2 = vec![0.0f32; 24];
+        for e in 0..2 {
+            for (k, &v) in s.iter().enumerate() {
+                expect2[e * 12 + k] = v;
+            }
+        }
+        assert_eq!(d2, expect2);
+        // Ambiguous (repeated values), non-3-D, and E==1 all fail loudly.
+        assert!(lora_deltas_stacked(8, &[2, 2, 2], &lora).is_err());
+        assert!(lora_deltas_stacked(24, &[3, 4], &lora).is_err());
+        assert!(lora_deltas_stacked(12, &[3, 4, 1], &lora).is_err());
+        // Dense entry point directs stacked shapes to the stacked variant.
+        assert!(lora_deltas(24, &lora).is_err());
+        assert!(lora_deltas(7, &lora).is_err());
+    }
+
+    #[test]
+    fn expert_suffix_detected_and_refused() {
+        assert!(has_expert_suffix("blk.5.ffn_down_exps.weight.E17"));
+        assert!(has_expert_suffix("blk.0.ffn_gate_exps.weight.E0"));
+        assert!(!has_expert_suffix("blk.5.ffn_down_exps.weight"));
+        assert!(!has_expert_suffix("blk.5.ffn_down.weight"));
+        assert!(!has_expert_suffix("blk.5.ffn_down_exps.weight.Ex"));
+        assert!(!has_expert_suffix("blk.5.ffn_gate.weight.E1"));
+        let p = TensorPatch::lora("blk.5.ffn_down_exps.weight.E17", 2, 1.0, vec![0.5; 4], vec![0.5; 4]);
+        assert!(p.validate(134217728).is_err());
+        let base = vec![0.1f32; 16];
+        assert!(materialize_deltas(&base, &p, "m").is_err());
     }
 
     #[test]

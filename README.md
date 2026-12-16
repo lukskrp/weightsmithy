@@ -291,6 +291,12 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 # tensor inventory with per-family shapes: see data/olmoe-inventory.md
 # Phase 1 maps: HF mlp.experts.{e}.{gate,up,down}_proj <-> GGUF blk.N.ffn_{gate,up,down}_exps (+.E{e} per-expert suffix),
 # mlp.gate <-> ffn_gate_inp (router: refused, not mapped for patching), q/k_norm <-> attn_{q,k}_norm
+# Phase 2 (expert-LoRA rank-N proof): rank-2 shared pair on blk.5.ffn_down_exps (drift 0.46, verify PASSED).
+# A (adapter, 3-D file) vs B (byte, same edit) are byte-identical over 40 tokens; C (byte, half alpha) diverges ~token 19.
+# stock llama.cpp applies MoE LoRA through per-expert 3-D tensors — a 2-D shared pair segfaults, so the writer emits 3-D.
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 40 --modes data/olmoe-exp-proof-full.json            # A: adapter path
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 40 --modes data/olmoe-exp-proof-full.json,data/olmoe-exp-proof-tiny.json  # B: byte path, same edit
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 40 --modes data/olmoe-exp-proof-half.json,data/olmoe-exp-proof-tiny.json  # C: byte path, half strength
 ```
 
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)

@@ -1,0 +1,1 @@
+{"name": "olmoe-exp-proof-tiny", "base_sha256": "sha256:44124e355d206f4668703302e40ce83fc28e35b53992580f8070de5a08713086", "format_version": 2, "patches": [{"tensor": "blk.5.ffn_down_exps.weight", "kind": "sparse-coo", "indices": [0], "deltas": [0.0]}]}

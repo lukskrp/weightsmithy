@@ -457,14 +457,20 @@ pub fn verify(
         })?;
         let numel = base.len();
         p.validate(numel)?;
-        let _ = shape;
         // Materialize the dense delta (shared with load-time application):
         // direction/LoRA patches are inherently dense, so they are judged on
-        // bytes + drift, never on touched fraction.
-        let deltas: Vec<f64> = weightsmithy_core::materialize_deltas(base, p, &mode.name)?
-            .into_iter()
-            .map(|d| d as f64)
-            .collect();
+        // bytes + drift, never on touched fraction. Stacked MoE LoRA needs
+        // the display dims to place the expert folds.
+        let stacked = matches!(p.kind, weightsmithy_core::PatchKind::Lora)
+            && p.lora.as_ref().and_then(|l| weightsmithy_core::lora_folds(numel, l)).map_or(false, |n| n > 1);
+        let deltas: Vec<f64> = if stacked {
+            weightsmithy_core::materialize_deltas_stacked(base, shape, p, &mode.name)?
+        } else {
+            weightsmithy_core::materialize_deltas(base, p, &mode.name)?
+        }
+        .into_iter()
+        .map(|d| d as f64)
+        .collect();
         let mut max_d = 0.0f32;
         let mut sum_sq_base = 0.0f64;
         let mut sum_sq_delta = 0.0f64;

@@ -78,8 +78,14 @@ pub fn patch_gguf_bytes(
             weightsmithy_core::PatchKind::Sparse => p,
             weightsmithy_core::PatchKind::Direction | weightsmithy_core::PatchKind::Lora => {
                 let base_f32 = dequant_tensor(&content, &patched, &p.tensor)?;
-                let dense =
-                    weightsmithy_core::materialize_deltas(&base_f32, p, "<llama-materialize>")?;
+                let dims = info.shape.dims();
+                let stacked = matches!(p.kind, weightsmithy_core::PatchKind::Lora)
+                    && p.lora.as_ref().and_then(|l| weightsmithy_core::lora_folds(base_f32.len(), l)).map_or(false, |n| n > 1);
+                let dense = if stacked {
+                    weightsmithy_core::materialize_deltas_stacked(&base_f32, dims, p, "<llama-materialize>")?
+                } else {
+                    weightsmithy_core::materialize_deltas(&base_f32, p, "<llama-materialize>")?
+                };
                 let mut indices = Vec::new();
                 let mut deltas = Vec::new();
                 for (i, &d) in dense.iter().enumerate() {
@@ -204,6 +210,31 @@ pub fn gguf_arch(model: &Path) -> Result<String> {
     }
 }
 
+/// Display dims for stacked MoE tensors (`*_exps.weight`) in a GGUF base:
+/// name -> dims (candle display order, e.g. `[1024, 2048, 64]`).
+/// Only stacked names in `targets` are looked up; anything else is ignored.
+/// Used by the adapter writer to size 3-D expert tensors (expert dim last).
+pub fn stacked_exps_dims(
+    base: &Path,
+    targets: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<usize>>> {
+    let bytes = std::fs::read(base).with_context(|| format!("reading {}", base.display()))?;
+    let mut cursor = std::io::Cursor::new(&bytes);
+    let content = Content::read(&mut cursor)
+        .with_context(|| format!("parsing GGUF {}", base.display()))?;
+    let mut out = std::collections::HashMap::new();
+    for t in targets {
+        if !t.ends_with("_exps.weight") {
+            continue;
+        }
+        let info = content.tensor_infos.get(*t).with_context(|| {
+            format!("stacked tensor '{t}' not in {}", base.display())
+        })?;
+        out.insert(t.to_string(), info.shape.dims().to_vec());
+    }
+    Ok(out)
+}
+
 /// Routing decision for a mode set on the llama backend.
 /// - Pristine: no patches at all — load the base directly.
 /// - Adapter: every patch is LoRA — load the base pristine and apply a
@@ -250,11 +281,18 @@ pub struct AdapterTensor {
 /// A/B keep HF (r,in)/(out,r) order; the writer emits file dims [in,r] /
 /// [r,out] as llama.cpp expects (candle writes dims reversed, which is
 /// exactly the GGUF file order here). Returns the written tensor base names.
+/// Stacked MoE experts (`*_exps.weight`) are emitted as **3-D** file tensors
+/// (logical (E,r,in)/(E,out,r), shared pair tiled over experts): stock
+/// llama.cpp applies them per selected expert via `mul_mat_id`, which indexes
+/// the expert dim — a 2-D pair segfaults there. `expert_dims` maps stacked
+/// base name -> display dims (read them with [`stacked_exps_dims`]); dense
+/// tensors ignore it. Per-expert `.E{n}` patches are refused (F1 slicing).
 /// The inverse is `weightsmithy_modes::import_gguf_lora` (file alpha becomes
 /// the patch alpha), which roundtrips this layout with identical math.
 pub fn write_lora_adapter(
     patches: &[&TensorPatch],
     arch: &str,
+    expert_dims: &std::collections::HashMap<String, Vec<usize>>,
     out: &Path,
 ) -> Result<Vec<AdapterTensor>> {
     use candle_core::quantized::gguf_file::{self, Value};
@@ -280,13 +318,66 @@ pub fn write_lora_adapter(
             anyhow::bail!("adapter writer: tensor '{}' has ragged LoRA factors", p.tensor);
         }
         let base = gguf_adapter_name(&p.tensor);
-        let base = gguf_adapter_name(&p.tensor);
+        if weightsmithy_core::has_expert_suffix(&base) {
+            anyhow::bail!(
+                "adapter writer: per-expert patch '{}' needs F1 slicing (not yet implemented)",
+                p.tensor
+            );
+        }
         // Fold alpha into B so file alpha 1.0 reproduces the v2 delta exactly
         // (llama.cpp divides by rank itself at apply time).
         let b_scaled: Vec<f32> = l.b.iter().map(|x| x * l.alpha).collect();
-        let a_t = Tensor::from_vec(l.a.clone(), (l.rank, inn), &dev)
+        // Stacked MoE tensors go out 3-D (logical (E,r,in)/(E,out,r), shared
+        // pair tiled): the MoE apply path indexes the expert dim per selected
+        // expert, and a 2-D pair segfaults there.
+        let stacked_e = if base.ends_with("_exps.weight") {
+            let dims = expert_dims.get(base.as_str()).with_context(|| {
+                format!("adapter writer: stacked tensor '{base}' needs display dims (read them from the base with stacked_exps_dims)")
+            })?;
+            // Order-independent: converters emit different dim orders, so match
+            // by value — the dims must be exactly {inn, out, E} in some order.
+            let numel: usize = dims.iter().product();
+            anyhow::ensure!(
+                dims.len() == 3 && inn * outn != 0 && numel % (inn * outn) == 0,
+                "adapter writer: stacked tensor '{base}' dims {dims:?} incompatible with LoRA (in={inn}, out={outn})"
+            );
+            let e = numel / (inn * outn);
+            anyhow::ensure!(e >= 1, "adapter writer: stacked tensor '{base}' has no experts");
+            let mut have = dims.clone();
+            have.sort_unstable();
+            let mut want = vec![inn, outn, e];
+            want.sort_unstable();
+            anyhow::ensure!(
+                have == want,
+                "adapter writer: stacked tensor '{base}' dims {dims:?} are not a permutation of (in={inn}, out={outn}, experts={e})"
+            );
+            // E == 1 is just dense: fall through to 2-D emission (a 3-D file
+            // with ne[2] == 1 would hit the same indexed-apply crash as 2-D).
+            if e == 1 {
+                None
+            } else {
+                Some(e)
+            }
+        } else {
+            None
+        };
+        let (a_flat, a_shape, b_flat, b_shape) = match stacked_e {
+            Some(e) => {
+                let mut af = Vec::with_capacity(e * l.rank * inn);
+                for _ in 0..e {
+                    af.extend_from_slice(&l.a);
+                }
+                let mut bf = Vec::with_capacity(e * outn * l.rank);
+                for _ in 0..e {
+                    bf.extend_from_slice(&b_scaled);
+                }
+                (af, vec![e, l.rank, inn], bf, vec![e, outn, l.rank])
+            }
+            None => (l.a.clone(), vec![l.rank, inn], b_scaled.clone(), vec![outn, l.rank]),
+        };
+        let a_t = Tensor::from_vec(a_flat, a_shape, &dev)
             .with_context(|| format!("adapter writer: A for '{base}'"))?;
-        let b_t = Tensor::from_vec(b_scaled, (outn, l.rank), &dev)
+        let b_t = Tensor::from_vec(b_flat, b_shape, &dev)
             .with_context(|| format!("adapter writer: B for '{base}'"))?;
         let qa = QTensor::quantize(&a_t, GgmlDType::F32)
             .with_context(|| format!("adapter writer: quantizing A for '{base}'"))?;
@@ -502,7 +593,9 @@ impl LlamaEngine {
                 let atmp = adapter_path(&base_id, modes);
                 if !atmp.exists() {
                     let arch = gguf_arch(gguf)?;
-                    write_lora_adapter(&loras, &arch, &atmp)?;
+                    let targets: Vec<&str> = loras.iter().map(|p| p.tensor.as_str()).collect();
+                    let exps = stacked_exps_dims(gguf, &targets)?;
+                    write_lora_adapter(&loras, &arch, &exps, &atmp)?;
                 }
                 eprintln!(
                     "weightsmithy: using runtime LoRA adapter ({} patches, no model copy)",
@@ -585,7 +678,10 @@ impl LlamaEngine {
                 if need_new {
                     if !atmp.exists() {
                         let arch = gguf_arch(&source)?;
-                        write_lora_adapter(&loras, &arch, &atmp)?;
+                        let source_p = PathBuf::from(&source);
+                        let targets: Vec<&str> = loras.iter().map(|p| p.tensor.as_str()).collect();
+                        let exps = stacked_exps_dims(&source_p, &targets)?;
+                        write_lora_adapter(&loras, &arch, &exps, &atmp)?;
                     }
                     eprintln!(
                         "weightsmithy: switching LoRA adapter in place (no model reload, no base rewrite)"
@@ -966,7 +1062,7 @@ mod tests {
         let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("adap.gguf");
-        let rep = write_lora_adapter(&[&p], "llama", &out).unwrap();
+        let rep = write_lora_adapter(&[&p], "llama", &std::collections::HashMap::new(), &out).unwrap();
         assert_eq!(rep.len(), 1);
         assert_eq!(rep[0].base, "blk.0.ffn_down.weight");
         assert_eq!(rep[0].rank, 2);
@@ -1016,7 +1112,7 @@ mod tests {
         let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("adap-rt.gguf");
-        write_lora_adapter(&[&p], "llama", &out).unwrap();
+        write_lora_adapter(&[&p], "llama", &std::collections::HashMap::new(), &out).unwrap();
         // Read back through the same view the import path uses (logical
         // shapes + flat f32, as the GGUF loader reports them).
         let mut map = std::collections::HashMap::new();
@@ -1048,6 +1144,52 @@ mod tests {
         for (x, y) in d0.iter().zip(d1.iter()) {
             assert!((x - y).abs() < 1e-6, "got {x} vs {y}");
         }
+    }
+
+    #[test]
+    fn adapter_stacked_experts_emit_3d() {
+        use weightsmithy_core::TensorPatch;
+        // Shared rank-2 pair on a stacked expert tensor, E=2 experts.
+        // File tensors must be 3-D (logical (E,r,in)/(E,out,r)) so the MoE
+        // apply path can index the expert dim per selected expert.
+        let a = vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let b = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let p = TensorPatch::lora("blk.0.ffn_down_exps.weight", 2, 4.0, a.clone(), b.clone());
+        let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("adap-stack.gguf");
+        let mut counts = std::collections::HashMap::new();
+        // F16-style display order [E, out, in] (converters emit different
+        // orders; the writer matches by value, never by position).
+        counts.insert("blk.0.ffn_down_exps.weight".to_string(), vec![2usize, 4, 3]);
+        let rep = write_lora_adapter(&[&p], "olmoe", &counts, &out).unwrap();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].base, "blk.0.ffn_down_exps.weight");
+        let f = std::fs::File::open(&out).unwrap();
+        let content = candle_core::quantized::gguf_file::Content::read(
+            &mut std::io::BufReader::new(&f),
+        )
+        .unwrap();
+        assert_eq!(content.tensor_infos["blk.0.ffn_down_exps.weight.lora_a"].shape.dims(), &[2, 2, 3]);
+        assert_eq!(content.tensor_infos["blk.0.ffn_down_exps.weight.lora_b"].shape.dims(), &[2, 4, 2]);
+        // Shared pair tiled over experts; B prescaled by alpha = 4.
+        let qa = read_named(&out, "blk.0.ffn_down_exps.weight.lora_a");
+        let qb = read_named(&out, "blk.0.ffn_down_exps.weight.lora_b");
+        assert_eq!(qa, [a.clone(), a.clone()].concat());
+        let be: Vec<f32> = b.iter().map(|x| 4.0 * x).collect();
+        assert_eq!(qb, [be.clone(), be].concat());
+        // Missing counts entry fails loud, not silent 2-D.
+        let out2 = dir.join("adap-stack-nocount.gguf");
+        assert!(write_lora_adapter(&[&p], "olmoe", &std::collections::HashMap::new(), &out2).is_err());
+        // Incompatible dims fail loud (right multiple, wrong multiset).
+        let mut bad = std::collections::HashMap::new();
+        bad.insert("blk.0.ffn_down_exps.weight".to_string(), vec![6usize, 4, 2]);
+        let out3 = dir.join("adap-stack-bad.gguf");
+        assert!(write_lora_adapter(&[&p], "olmoe", &bad, &out3).is_err());
+        // Per-expert patches wait for F1 slicing.
+        let pe = TensorPatch::lora("blk.0.ffn_down_exps.weight.E3", 2, 4.0, a, b);
+        let out4 = dir.join("adap-stack-e.gguf");
+        assert!(write_lora_adapter(&[&pe], "olmoe", &counts, &out4).is_err());
     }
 
     #[test]

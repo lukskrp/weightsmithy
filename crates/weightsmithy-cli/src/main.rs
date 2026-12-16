@@ -725,7 +725,9 @@ fn main() -> Result<()> {
                     anyhow::bail!("no LoRA patches in {}", modes.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
                 }
                 let arch = weightsmithy_llama::gguf_arch(&base)?;
-                let rep = weightsmithy_llama::write_lora_adapter(&loras, &arch, &out)?;
+                let targets: Vec<&str> = loras.iter().map(|p| p.tensor.as_str()).collect();
+                let exps = weightsmithy_llama::stacked_exps_dims(&base, &targets)?;
+                let rep = weightsmithy_llama::write_lora_adapter(&loras, &arch, &exps, &out)?;
                 for c in conflicts {
                     eprintln!("conflict: {c}");
                 }

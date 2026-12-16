@@ -27,7 +27,7 @@ directions, or LoRA factors — never full weight copies. Engine wraps existing 
 - [x] Real-model candle hooks: `weightsmithy-trace` — real 2-layer decoder transformer (rmsnorm + masked MHA + MLP + residuals, LM head) with per-layer `resid_pre/attn_out/resid_mid/mlp_out/resid_post` hooks; last-token LAT readout; zero-ablation causality proof; `trace` + `trace-captures` CLI close the loop to `extract-direction`
 - [x] Phase A — RoPE + KV-cache + generation: interleaved `rope_i` tables (hand-verified), per-layer `KvCache` stepwise decoding, greedy + temperature + top-k sampling, per-step `StepTrace` hooks during generation; cache-equivalence test
 - [x] Phase B — real SmolLM2-135M: GQA + halves-RoPE + SwiGLU, HF/GGUF weight mapping with transpose-on-load, `tokenizers` BPE, `generate-real`/`perplexity` CLI; ppl 5.0 gate; live sweep layers 2-8 at cosine 0.89-0.92; bake→verify→generate loop with late-diverging mode
-- [x] Phase C — llama.cpp backend (`--features llama`): GGUF byte-patching (F32/F16 + materialized direction/LoRA), `LlamaEngine` behind `InferenceEngine`, 10/10 prefix-token parity vs candle on Q8_0, K-quant refusal boundary demoed both ways
+- [x] Phase C — llama.cpp backend (`--features llama`): GGUF byte-patching (F32/F16 exact-ish, all quants via dequant→patch→requant), `LlamaEngine` behind `InferenceEngine`, 10/10 prefix-token parity vs candle on Q8_0, late-diverging patched generation on F16 *and* Q8_0
 - [x] Mode v2, M1 — direction encoding: `kind: direction` stores the vector, materialized at load (`terse-dir.json`: 13 KB vs 1.5 MB sparse, same behavior)
 - [x] Mode v2, M2 — LoRA encoding: `kind: lora` rank-r factors, all linear layers (`terse-lora.json`: 48 KB pretty / 8.4 KB payload); sparse/direction/LoRA proven behavior-identical on the same edit
 - [x] Mode v2, M3 — llama materialization: direction/LoRA → f32/F16 GGUF bytes; same late divergence through llama.cpp as candle
@@ -74,7 +74,7 @@ files behave exactly as before (see repro below).
 - `crates/weightsmithy-modes` — JSON save/load, base-id verify, `verify`/`verify_file` fluency + byte budgets, `token_agreement`, fidelity plumbing
 - `crates/weightsmithy-engine` — `InferenceEngine` trait + `TinyWrappedEngine` (candle-traced forward, load-time patch, live activations, `switch_modes`, `trace_hidden`)
 - `crates/weightsmithy-trace` — real candle transformer (byte tokenizer, deterministic splitmix init, RoPE halves+interleaved, GQA, SwiGLU, greedy/temp/**top-k** sampling) + per-layer hooks + per-step `StepTrace` records during generation + `build_capture`/`build_sweep`(+`_ids`) into `ContrastCapture` + `from_llama_map` HF/GGUF loader + `nll` + `generate_ids`
-- `crates/weightsmithy-llama` — `patch_gguf_bytes` (sparse + materialized direction/LoRA, F32/F16 only) + `LlamaEngine` (temp-copy load, greedy/temp sampling, in-place `reload`, `InferenceEngine` impl with honest empty activations)
+- `crates/weightsmithy-llama` — `patch_gguf_bytes` (sparse + materialized direction/LoRA; F32 exact, F16 half-roundtrip, quants via dequant→patch→requant) + `LlamaEngine` (temp-copy load, greedy/temp sampling, in-place `reload`, `InferenceEngine` impl with honest empty activations)
 - `crates/weightsmithy-cli` — `stats`, `diff-weights`, `apply`, `apply-stack`, `extract-direction`, `bake-mode` (`--from-direction`/`--as-lora`), `verify` (`--max-bytes`, `--require-fidelity`), `fidelity` (`--attach`), `generate`, `inspect`, `trace`, `trace-captures` (toy or `--model/--config/--tokenizer` real path), `generate-trace` (`--temperature/--top-k`, per-step trace in output), `generate-real` (`--backend candle|llama`, `--modes`, `--top-k`), `perplexity` (+ `examples/gen_tiny.rs`, loader `examples/gen_tiny_gguf.rs` fixture generators)
 
 ## Reproduce the tiny-model proofs
@@ -181,7 +181,10 @@ One-time downloads into `data/pretrained/smollm2-135M-instruct/` (gitignored):
 # base vs patched on llama.cpp: same late divergence as the candle path ("...used to make" vs "...simple sugar that")
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-dir-f16.json
-# K-quant boundary still holds: direction on Q8_0 refuses with a naming tensor+dtype error
+# K-quant boundary LIFTED: direction mode on Q8_0 applies via dequant→patch→requant (verify the drift, then generate)
+./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model-q8_0.gguf data/real-dir.layer5.json --tensor blk.5.ffn_down.weight --alpha 1.0 --from-direction --name terse-q8-dir data/real-terse-q8-dir.json
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model-q8_0.gguf data/real-terse-q8-dir.json
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-q8_0.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-q8-dir.json
 ```
 
 ## Reproduce Phase B (real SmolLM2-135M — needs downloads, gitignored)
@@ -216,10 +219,9 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 # same Q8_0 GGUF, greedy both backends — first 10 tokens identical, then natural kernel drift
 ./target/debug/weightsmithy generate-real --model data/pretrained/smollm2-135M/model-q8_0.gguf --config ... --tokenizer ... --prompt "The capital of France is" --max-tokens 16
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-q8_0.gguf --prompt "The capital of France is" --max-tokens 16
-# K-quant boundary, both directions:
-./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model-q8_0.gguf data/real-dir.layer5.json --tensor blk.5.ffn_down.weight --alpha 1.0 --threshold 0.01 --name terse-q8 data/real-terse-q8.json
-./target/debug/weightsmithy generate-real --model .../model-q8_0.gguf --config ... --tokenizer ... --prompt "..." --modes data/real-terse-q8.json   # works (dequant-apply)
-./target/debug/weightsmithy generate-real --backend llama --model .../model-q8_0.gguf --prompt "..." --modes data/real-terse-q8.json                # clean refusal naming tensor+dtype
+# K-quant boundary LIFTED: direction/LoRA/sparse modes apply to quantized tensors via
+# dequantize→patch→requant (see M3 section above for the late-diverging proof); the
+# verify norm-drift gate is the guard — measure, don't assume
 ```
 
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)

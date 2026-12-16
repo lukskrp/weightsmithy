@@ -680,7 +680,15 @@ fn main() -> Result<()> {
             let bw = open_any(&base)?;
             let bmap = load_base_map(bw.as_ref())?;
             // Validate every patch against the base it will apply to.
+            // Router edits are refused (policy): routing is a different
+            // intervention class from editing experts.
             for p in &patches {
+                if weightsmithy_modes::is_router_tensor(&p.tensor) {
+                    anyhow::bail!(
+                        "adapter targets router tensor '{}': routing is a different intervention class from editing experts (refused)",
+                        p.tensor
+                    );
+                }
                 let (_, bdata) = bmap.get(&p.tensor).with_context(|| {
                     format!("adapter targets '{}', not in base {}", p.tensor, base.display())
                 })?;

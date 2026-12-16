@@ -203,15 +203,39 @@ pub fn gguf_adapter_name(name: &str) -> String {
                 "self_attn.k_proj.weight" => Some(format!("blk.{idx}.attn_k.weight")),
                 "self_attn.v_proj.weight" => Some(format!("blk.{idx}.attn_v.weight")),
                 "self_attn.o_proj.weight" => Some(format!("blk.{idx}.attn_output.weight")),
+                "self_attn.q_norm.weight" => Some(format!("blk.{idx}.attn_q_norm.weight")),
+                "self_attn.k_norm.weight" => Some(format!("blk.{idx}.attn_k_norm.weight")),
                 "mlp.gate_proj.weight" => Some(format!("blk.{idx}.ffn_gate.weight")),
                 "mlp.up_proj.weight" => Some(format!("blk.{idx}.ffn_up.weight")),
                 "mlp.down_proj.weight" => Some(format!("blk.{idx}.ffn_down.weight")),
+                "mlp.gate.weight" => Some(format!("blk.{idx}.ffn_gate_inp.weight")),
                 "input_layernorm.weight" => Some(format!("blk.{idx}.attn_norm.weight")),
                 "post_attention_layernorm.weight" => Some(format!("blk.{idx}.ffn_norm.weight")),
                 _ => None,
             };
             if let Some(m) = mapped {
                 return m;
+            }
+            // MoE per-expert linears (e.g. OLMoE): one HF tensor per expert,
+            // one stacked GGUF tensor per layer. Forward maps to the stacked
+            // name with the F1 per-expert suffix:
+            // model.layers.{i}.mlp.experts.{e}.down_proj.weight
+            //   -> blk.{i}.ffn_down_exps.weight.E{e}
+            if let Some(exp_rest) = tail.strip_prefix("mlp.experts.") {
+                let mut eit = exp_rest.splitn(2, '.');
+                if let (Some(e), Some(leaf)) = (eit.next(), eit.next()) {
+                    if e.parse::<usize>().is_ok() {
+                        let stack = match leaf {
+                            "gate_proj.weight" => Some("ffn_gate_exps"),
+                            "up_proj.weight" => Some("ffn_up_exps"),
+                            "down_proj.weight" => Some("ffn_down_exps"),
+                            _ => None,
+                        };
+                        if let Some(s) = stack {
+                            return format!("blk.{idx}.{s}.weight.E{e}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -239,17 +263,41 @@ pub fn gguf_to_hf_adapter_name(name: &str) -> Option<String> {
                 "attn_k.weight" => Some(format!("model.layers.{idx}.self_attn.k_proj.weight")),
                 "attn_v.weight" => Some(format!("model.layers.{idx}.self_attn.v_proj.weight")),
                 "attn_output.weight" => Some(format!("model.layers.{idx}.self_attn.o_proj.weight")),
+                "attn_q_norm.weight" => Some(format!("model.layers.{idx}.self_attn.q_norm.weight")),
+                "attn_k_norm.weight" => Some(format!("model.layers.{idx}.self_attn.k_norm.weight")),
                 "ffn_gate.weight" => Some(format!("model.layers.{idx}.mlp.gate_proj.weight")),
                 "ffn_up.weight" => Some(format!("model.layers.{idx}.mlp.up_proj.weight")),
                 "ffn_down.weight" => Some(format!("model.layers.{idx}.mlp.down_proj.weight")),
+                "ffn_gate_inp.weight" => Some(format!("model.layers.{idx}.mlp.gate.weight")),
                 "attn_norm.weight" => Some(format!("model.layers.{idx}.input_layernorm.weight")),
                 "ffn_norm.weight" => {
                     Some(format!("model.layers.{idx}.post_attention_layernorm.weight"))
                 }
+                // Stacked expert tensors are one-to-many (one GGUF stack =
+                // N HF per-expert tensors): no single HF counterpart.
+                // Per-expert F1 suffixes below map back individually.
+                "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => None,
                 _ => None,
             };
             if mapped.is_some() {
                 return mapped;
+            }
+            // F1 per-expert suffix: blk.{i}.ffn_down_exps.weight.E{e} ->
+            // model.layers.{i}.mlp.experts.{e}.down_proj.weight
+            for (stack, leaf) in [
+                ("ffn_gate_exps", "gate_proj"),
+                ("ffn_up_exps", "up_proj"),
+                ("ffn_down_exps", "down_proj"),
+            ] {
+                let prefix = format!("{stack}.weight.E");
+                if let Some(e) = tail.strip_prefix(prefix.as_str()) {
+                    if e.parse::<usize>().is_ok() {
+                        return Some(format!(
+                            "model.layers.{idx}.mlp.experts.{e}.{leaf}.weight"
+                        ));
+                    }
+                    return None;
+                }
             }
         }
     }
@@ -263,6 +311,14 @@ pub fn gguf_to_hf_adapter_name(name: &str) -> Option<String> {
         return Some("lm_head.weight".to_string());
     }
     None
+}
+
+/// True for MoE router tensors (`mlp.gate` / `ffn_gate_inp`), in either naming.
+/// Router edits are refused (policy): routing is a different intervention
+/// class from editing experts — same reasoning as the component-output
+/// steering refusal. Callers refuse at load/import time with a clear error.
+pub fn is_router_tensor(name: &str) -> bool {
+    name.ends_with("mlp.gate.weight") || name.ends_with("ffn_gate_inp.weight")
 }
 
 /// Import a standard llama.cpp GGUF LoRA adapter (`general.type = "adapter"`,
@@ -737,6 +793,9 @@ mod tests {
             ("model.layers.0.mlp.gate_proj.weight", "blk.0.ffn_gate.weight"),
             ("model.layers.0.mlp.up_proj.weight", "blk.0.ffn_up.weight"),
             ("model.layers.0.mlp.down_proj.weight", "blk.0.ffn_down.weight"),
+            ("model.layers.2.self_attn.q_norm.weight", "blk.2.attn_q_norm.weight"),
+            ("model.layers.2.self_attn.k_norm.weight", "blk.2.attn_k_norm.weight"),
+            ("model.layers.4.mlp.gate.weight", "blk.4.ffn_gate_inp.weight"),
             ("model.layers.12.input_layernorm.weight", "blk.12.attn_norm.weight"),
             (
                 "model.layers.3.post_attention_layernorm.weight",
@@ -750,6 +809,24 @@ mod tests {
             assert_eq!(gguf_adapter_name(hf), gguf, "forward {hf}");
             assert_eq!(gguf_to_hf_adapter_name(gguf).as_deref(), Some(hf), "reverse {gguf}");
         }
+        // MoE per-expert linears map to the stacked name with the F1 suffix,
+        // and back individually.
+        let exp_cases = [
+            ("model.layers.5.mlp.experts.0.gate_proj.weight", "blk.5.ffn_gate_exps.weight.E0"),
+            ("model.layers.5.mlp.experts.17.up_proj.weight", "blk.5.ffn_up_exps.weight.E17"),
+            ("model.layers.0.mlp.experts.63.down_proj.weight", "blk.0.ffn_down_exps.weight.E63"),
+        ];
+        for (hf, gguf) in exp_cases {
+            assert_eq!(gguf_adapter_name(hf), gguf, "forward {hf}");
+            assert_eq!(gguf_to_hf_adapter_name(gguf).as_deref(), Some(hf), "reverse {gguf}");
+        }
+        // Stacked expert tensors are one-to-many: no single HF counterpart.
+        assert_eq!(gguf_to_hf_adapter_name("blk.5.ffn_down_exps.weight"), None);
+        assert_eq!(gguf_to_hf_adapter_name("blk.5.ffn_gate_exps.weight"), None);
+        assert_eq!(gguf_to_hf_adapter_name("blk.5.ffn_up_exps.weight"), None);
+        // Non-numeric expert indices are not names.
+        assert_eq!(gguf_adapter_name("model.layers.5.mlp.experts.x.down_proj.weight"), "model.layers.5.mlp.experts.x.down_proj.weight");
+        assert_eq!(gguf_to_hf_adapter_name("blk.5.ffn_down_exps.weight.Ex"), None);
         // Passthrough names have no HF counterpart.
         assert_eq!(
             gguf_to_hf_adapter_name("blk.3.attn_k.weight").as_deref(),
@@ -757,5 +834,16 @@ mod tests {
         );
         assert_eq!(gguf_to_hf_adapter_name("blk.3.foo.weight"), None);
         assert_eq!(gguf_to_hf_adapter_name("other.weight"), None);
+    }
+
+    #[test]
+    fn router_tensors_detected_in_both_namings() {
+        assert!(is_router_tensor("model.layers.5.mlp.gate.weight"));
+        assert!(is_router_tensor("blk.5.ffn_gate_inp.weight"));
+        assert!(!is_router_tensor("model.layers.5.mlp.experts.5.gate_proj.weight"));
+        assert!(!is_router_tensor("blk.5.ffn_gate_exps.weight"));
+        assert!(!is_router_tensor("blk.5.ffn_gate_exps.weight.E5"));
+        assert!(!is_router_tensor("blk.5.ffn_gate.weight"));
+        assert!(!is_router_tensor("output.weight"));
     }
 }

@@ -279,6 +279,20 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 # verify norm-drift gate is the guard — measure, don't assume
 ```
 
+## Reproduce Phase 0/1 (OLMoE-1B-7B first contact + MoE name maps)
+
+```sh
+# one-time downloads into data/pretrained/olmoe-1b-7b/ (gitignored):
+# bartowski/OLMoE-1B-7B-0924-Instruct-GGUF (Apache 2.0, imatrix quants of allenai/OLMoE-1B-7B-0924-Instruct)
+#   OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf (3.92 GB, sha256:3bd9ec48…40e1fe) — daily driver
+#   OLMoE-1B-7B-0924-Instruct-f16.gguf (12.89 GB, sha256:44124e35…087130) — exact-math proofs
+# first contact: general.architecture reads olmoe, 195 tensors (64 experts/layer top-8), sane greedy output on both files
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 32
+# tensor inventory with per-family shapes: see data/olmoe-inventory.md
+# Phase 1 maps: HF mlp.experts.{e}.{gate,up,down}_proj <-> GGUF blk.N.ffn_{gate,up,down}_exps (+.E{e} per-expert suffix),
+# mlp.gate <-> ffn_gate_inp (router: refused, not mapped for patching), q/k_norm <-> attn_{q,k}_norm
+```
+
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)
 
 ```sh

@@ -319,7 +319,8 @@ pub fn write_lora_adapter(
 }
 
 /// Shared prelude for load/reload: base id + per-mode validation +
-/// steer ban (no activation hooks in this backend).
+/// steer ban (no activation hooks in this backend) + router ban
+/// (routing is a different intervention class from editing experts).
 fn check_modes(gguf: &Path, modes: &[ModeFile]) -> Result<String> {
     let base_id = format!("sha256:{}", sha256_file(gguf)?);
     for m in modes {
@@ -329,6 +330,16 @@ fn check_modes(gguf: &Path, modes: &[ModeFile]) -> Result<String> {
     if modes.iter().flat_map(|m| &m.patches).any(|p| p.is_steer()) {
         anyhow::bail!(
             "llama backend cannot apply runtime steering (no activation hooks in llama.cpp); use the candle backend (--backend candle)"
+        );
+    }
+    if let Some(p) = modes
+        .iter()
+        .flat_map(|m| &m.patches)
+        .find(|p| weightsmithy_modes::is_router_tensor(&p.tensor))
+    {
+        anyhow::bail!(
+            "llama backend refuses router patches (tensor '{}'): routing is a different intervention class from editing experts",
+            p.tensor
         );
     }
     Ok(base_id)

@@ -164,6 +164,14 @@ Scaling note (fixed 2026-12-16): llama.cpp applies `file_alpha/rank` itself at
 apply time (`get_scale`), so the exporter folds `alpha` — not `alpha/rank` —
 into B with file alpha 1.0. The old folding was off by 1/rank for rank > 1
 (rank-1 e2e proofs were unaffected, which is why it survived this long).
+Live rank-2 proof (sensitive by construction — full vs half diverge at token ~11):
+```sh
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 40 --modes data/rank2-proof-full.json            # A: adapter path
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 40 --modes data/rank2-proof-full.json,data/rank2-proof-tiny.json  # B: byte path, same edit
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 40 --modes data/rank2-proof-half.json,data/rank2-proof-tiny.json  # C: byte path, half strength
+# result: A and B byte-identical (adapter == v2 math at rank 2); A vs C agree
+# only 0.23 — under the old folding A would have matched C instead.
+```
 
 ## Reproduce steer-add (runtime steering, no weight changes)
 

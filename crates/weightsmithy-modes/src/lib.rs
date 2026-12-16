@@ -189,6 +189,164 @@ pub fn import_lora(
     Ok(patches)
 }
 
+/// Map a base tensor name to the GGUF name llama.cpp expects in adapter files.
+/// HF Llama names (`model.layers.{i}.*`) map to GGUF names (`blk.{i}.*`);
+/// anything else passes through unchanged (works when modes were baked
+/// against a GGUF base, and fails loudly inside llama.cpp otherwise).
+pub fn gguf_adapter_name(name: &str) -> String {
+    // model.layers.{i}.self_attn.{q,k,v,o}_proj.weight -> blk.{i}.attn_{q,k,v,output}.weight
+    if let Some(rest) = name.strip_prefix("model.layers.") {
+        let mut it = rest.splitn(2, '.');
+        if let (Some(idx), Some(tail)) = (it.next(), it.next()) {
+            let mapped = match tail {
+                "self_attn.q_proj.weight" => Some(format!("blk.{idx}.attn_q.weight")),
+                "self_attn.k_proj.weight" => Some(format!("blk.{idx}.attn_k.weight")),
+                "self_attn.v_proj.weight" => Some(format!("blk.{idx}.attn_v.weight")),
+                "self_attn.o_proj.weight" => Some(format!("blk.{idx}.attn_output.weight")),
+                "mlp.gate_proj.weight" => Some(format!("blk.{idx}.ffn_gate.weight")),
+                "mlp.up_proj.weight" => Some(format!("blk.{idx}.ffn_up.weight")),
+                "mlp.down_proj.weight" => Some(format!("blk.{idx}.ffn_down.weight")),
+                "input_layernorm.weight" => Some(format!("blk.{idx}.attn_norm.weight")),
+                "post_attention_layernorm.weight" => Some(format!("blk.{idx}.ffn_norm.weight")),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                return m;
+            }
+        }
+    }
+    if name == "model.embed_tokens.weight" {
+        return "token_embd.weight".to_string();
+    }
+    if name == "model.norm.weight" {
+        return "output_norm.weight".to_string();
+    }
+    if name == "lm_head.weight" {
+        return "output.weight".to_string();
+    }
+    name.to_string()
+}
+
+/// Inverse of [`gguf_adapter_name`]: GGUF adapter tensor base name back to the
+/// HF name v2 modes use. Returns `None` for names with no HF counterpart
+/// (already-GGUF or unknown names pass through unchanged by the caller).
+pub fn gguf_to_hf_adapter_name(name: &str) -> Option<String> {
+    if let Some(rest) = name.strip_prefix("blk.") {
+        let mut it = rest.splitn(2, '.');
+        if let (Some(idx), Some(tail)) = (it.next(), it.next()) {
+            let mapped = match tail {
+                "attn_q.weight" => Some(format!("model.layers.{idx}.self_attn.q_proj.weight")),
+                "attn_k.weight" => Some(format!("model.layers.{idx}.self_attn.k_proj.weight")),
+                "attn_v.weight" => Some(format!("model.layers.{idx}.self_attn.v_proj.weight")),
+                "attn_output.weight" => Some(format!("model.layers.{idx}.self_attn.o_proj.weight")),
+                "ffn_gate.weight" => Some(format!("model.layers.{idx}.mlp.gate_proj.weight")),
+                "ffn_up.weight" => Some(format!("model.layers.{idx}.mlp.up_proj.weight")),
+                "ffn_down.weight" => Some(format!("model.layers.{idx}.mlp.down_proj.weight")),
+                "attn_norm.weight" => Some(format!("model.layers.{idx}.input_layernorm.weight")),
+                "ffn_norm.weight" => {
+                    Some(format!("model.layers.{idx}.post_attention_layernorm.weight"))
+                }
+                _ => None,
+            };
+            if mapped.is_some() {
+                return mapped;
+            }
+        }
+    }
+    if name == "token_embd.weight" {
+        return Some("model.embed_tokens.weight".to_string());
+    }
+    if name == "output_norm.weight" {
+        return Some("model.norm.weight".to_string());
+    }
+    if name == "output.weight" {
+        return Some("lm_head.weight".to_string());
+    }
+    None
+}
+
+/// Import a standard llama.cpp GGUF LoRA adapter (`general.type = "adapter"`,
+/// `adapter.type = "lora"`) into `lora` patches — the inverse of the export
+/// side, which emits exactly this layout.
+///
+/// `adapter` maps tensor name -> (logical shape, flat f32) as the GGUF loader
+/// reports them: pairs `{base}.lora_a` with logical shape `(rank, in)` and
+/// `{base}.lora_b` with `(out, rank)`. `file_alpha` is the file-level
+/// `adapter.lora.alpha` (llama.cpp applies `file_alpha/rank` at apply time,
+/// so each patch takes `alpha = file_alpha` and the math matches exactly).
+/// A missing alpha (`0.0`, i.e. no such metadata) means "no file scaling",
+/// so each patch takes `alpha = rank` (scale 1.0). Patch tensor names keep
+/// the GGUF `{base}` form; the caller remaps to HF names when the base is a
+/// safetensors model (see [`gguf_to_hf_adapter_name`]).
+pub fn import_gguf_lora(
+    adapter: &HashMap<String, (Vec<usize>, Vec<f32>)>,
+    file_alpha: f32,
+) -> Result<Vec<weightsmithy_core::TensorPatch>> {
+    use std::collections::BTreeMap;
+    use weightsmithy_core::TensorPatch;
+    if file_alpha != 0.0 && !file_alpha.is_finite() {
+        anyhow::bail!("adapter alpha must be finite or 0.0 (missing), got {file_alpha}");
+    }
+    // (base tensor name) -> (A, B) slots.
+    let mut grouped: BTreeMap<String, (Option<(Vec<usize>, Vec<f32>)>, Option<(Vec<usize>, Vec<f32>)>)> =
+        BTreeMap::new();
+    let mut skipped_norm = 0usize;
+    for (name, (shape, data)) in adapter {
+        // llama.cpp itself ignores `*_norm.weight` entries in adapter files.
+        if name.ends_with("_norm.weight") {
+            skipped_norm += 1;
+            continue;
+        }
+        let (base, is_a) = if let Some(b) = name.strip_suffix(".lora_a") {
+            (b.to_string(), true)
+        } else if let Some(b) = name.strip_suffix(".lora_b") {
+            (b.to_string(), false)
+        } else {
+            anyhow::bail!(
+                "adapter key '{name}' is not a LoRA A/B tensor (expected '{{tensor}}.lora_a' / '{{tensor}}.lora_b')"
+            );
+        };
+        if base.is_empty() {
+            anyhow::bail!("adapter key '{name}' has an empty base tensor name");
+        }
+        let entry = grouped.entry(base).or_insert((None, None));
+        let slot = if is_a { &mut entry.0 } else { &mut entry.1 };
+        if slot.is_some() {
+            anyhow::bail!("duplicate LoRA slot for '{name}'");
+        }
+        *slot = Some((shape.clone(), data.clone()));
+    }
+    if grouped.is_empty() {
+        anyhow::bail!("adapter contains no .lora_a/.lora_b tensors");
+    }
+    let _ = skipped_norm;
+    let mut patches = Vec::new();
+    for (tensor, (a, b)) in grouped {
+        let (a_shape, a_data) =
+            a.with_context(|| format!("tensor '{tensor}': lora_a missing its lora_b"))?;
+        let (b_shape, b_data) =
+            b.with_context(|| format!("tensor '{tensor}': lora_b missing its lora_a"))?;
+        if a_shape.len() != 2 || b_shape.len() != 2 {
+            anyhow::bail!(
+                "tensor '{tensor}': LoRA factors must be 2-D, got A={a_shape:?} B={b_shape:?}"
+            );
+        }
+        let (r, inn) = (a_shape[0], a_shape[1]);
+        let (out, rb) = (b_shape[0], b_shape[1]);
+        if r == 0 || inn == 0 || out == 0 {
+            anyhow::bail!("tensor '{tensor}': degenerate LoRA shapes A={a_shape:?} B={b_shape:?}");
+        }
+        if rb != r {
+            anyhow::bail!(
+                "tensor '{tensor}': B inner dim {rb} != rank {r} (A says rank {r})"
+            );
+        }
+        let alpha = if file_alpha == 0.0 { r as f32 } else { file_alpha };
+        patches.push(TensorPatch::lora(&tensor, r, alpha, a_data, b_data));
+    }
+    Ok(patches)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerifyTensor {
     pub tensor: String,
@@ -504,5 +662,100 @@ mod tests {
         // Base names carry the .weight suffix, matching base weight maps.
         let patches = import_lora(&peft_map(), 16.0).unwrap();
         assert!(patches.iter().all(|p| p.tensor.ends_with(".weight")));
+    }
+
+    fn gguf_adapter_map() -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        // Layout as the export side writes it: {base}.lora_a (rank, in),
+        // {base}.lora_b (out, rank), logical shapes as the loader reports.
+        let mut m = HashMap::new();
+        m.insert(
+            "blk.0.ffn_down.weight.lora_a".to_string(),
+            (vec![2, 3], vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        );
+        m.insert(
+            "blk.0.ffn_down.weight.lora_b".to_string(),
+            (vec![4, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        );
+        m
+    }
+
+    #[test]
+    fn import_gguf_lora_pairs_and_scales() {
+        let patches = import_gguf_lora(&gguf_adapter_map(), 1.0).unwrap();
+        assert_eq!(patches.len(), 1);
+        let p = &patches[0];
+        assert_eq!(p.tensor, "blk.0.ffn_down.weight");
+        assert_eq!(p.kind, weightsmithy_core::PatchKind::Lora);
+        let l = p.lora.as_ref().unwrap();
+        assert_eq!(l.rank, 2);
+        // File alpha becomes the patch alpha (llama.cpp applies alpha/rank).
+        assert_eq!(l.alpha, 1.0);
+        assert_eq!(l.a, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(l.b.len(), 8);
+        // Validates against the matching base numel (4x3).
+        assert!(p.validate(12).is_ok());
+        assert!(p.validate(10).is_err());
+    }
+
+    #[test]
+    fn import_gguf_lora_missing_alpha_means_rank() {
+        // No adapter.lora.alpha metadata (0.0): alpha = rank -> scale 1.0.
+        let patches = import_gguf_lora(&gguf_adapter_map(), 0.0).unwrap();
+        assert_eq!(patches[0].lora.as_ref().unwrap().alpha, 2.0);
+    }
+
+    #[test]
+    fn import_gguf_lora_rejects_broken_adapters() {
+        // Missing B.
+        let mut m = HashMap::new();
+        m.insert("w.lora_a".to_string(), (vec![2, 4], vec![0.0; 8]));
+        assert!(import_gguf_lora(&m, 1.0).is_err());
+        // Non-LoRA key.
+        let mut m2 = HashMap::new();
+        m2.insert("w.weight".to_string(), (vec![4], vec![0.0; 4]));
+        assert!(import_gguf_lora(&m2, 1.0).is_err());
+        // Rank mismatch between A and B.
+        let mut m3 = HashMap::new();
+        m3.insert("w.lora_a".to_string(), (vec![2, 4], vec![0.0; 8]));
+        m3.insert("w.lora_b".to_string(), (vec![4, 3], vec![0.0; 12]));
+        assert!(import_gguf_lora(&m3, 1.0).is_err());
+        // Non-finite alpha.
+        assert!(import_gguf_lora(&gguf_adapter_map(), f32::NAN).is_err());
+        // Empty adapter.
+        assert!(import_gguf_lora(&HashMap::new(), 1.0).is_err());
+        // PEFT-style keys are not GGUF adapter keys.
+        assert!(import_gguf_lora(&peft_map(), 1.0).is_err());
+    }
+
+    #[test]
+    fn adapter_names_roundtrip_both_ways() {
+        let cases = [
+            ("model.layers.5.self_attn.q_proj.weight", "blk.5.attn_q.weight"),
+            ("model.layers.0.self_attn.k_proj.weight", "blk.0.attn_k.weight"),
+            ("model.layers.1.self_attn.v_proj.weight", "blk.1.attn_v.weight"),
+            ("model.layers.2.self_attn.o_proj.weight", "blk.2.attn_output.weight"),
+            ("model.layers.0.mlp.gate_proj.weight", "blk.0.ffn_gate.weight"),
+            ("model.layers.0.mlp.up_proj.weight", "blk.0.ffn_up.weight"),
+            ("model.layers.0.mlp.down_proj.weight", "blk.0.ffn_down.weight"),
+            ("model.layers.12.input_layernorm.weight", "blk.12.attn_norm.weight"),
+            (
+                "model.layers.3.post_attention_layernorm.weight",
+                "blk.3.ffn_norm.weight",
+            ),
+            ("model.embed_tokens.weight", "token_embd.weight"),
+            ("model.norm.weight", "output_norm.weight"),
+            ("lm_head.weight", "output.weight"),
+        ];
+        for (hf, gguf) in cases {
+            assert_eq!(gguf_adapter_name(hf), gguf, "forward {hf}");
+            assert_eq!(gguf_to_hf_adapter_name(gguf).as_deref(), Some(hf), "reverse {gguf}");
+        }
+        // Passthrough names have no HF counterpart.
+        assert_eq!(
+            gguf_to_hf_adapter_name("blk.3.attn_k.weight").as_deref(),
+            Some("model.layers.3.self_attn.k_proj.weight")
+        );
+        assert_eq!(gguf_to_hf_adapter_name("blk.3.foo.weight"), None);
+        assert_eq!(gguf_to_hf_adapter_name("other.weight"), None);
     }
 }

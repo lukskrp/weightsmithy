@@ -95,7 +95,12 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         require_fidelity: bool,
     },
-    /// Import a standard PEFT LoRA adapter file as a v2 lora mode.
+    /// Import a standard LoRA adapter file as a v2 lora mode.
+    /// Two formats: PEFT safetensors (`*.lora_A/B.weight` + `--alpha` or
+    /// `--adapter-config`) and standard llama.cpp GGUF adapters
+    /// (`{tensor}.lora_a/b` + in-file `adapter.lora.alpha`, overridable
+    /// with `--alpha`). GGUF tensor names are remapped to HF names when the
+    /// base is a safetensors model.
     ImportLora {
         #[arg(long)]
         adapter: PathBuf,
@@ -109,6 +114,18 @@ enum Cmd {
         alpha: Option<f32>,
         #[arg(long)]
         name: String,
+        out: PathBuf,
+    },
+    /// Export LoRA mode(s) as a standard llama.cpp GGUF adapter
+    /// (`general.type=adapter`), loadable by any llama.cpp consumer.
+    /// Inverse of `import-lora` on a GGUF adapter. Needs `--features llama`.
+    ExportLora {
+        /// GGUF base (provides `general.architecture` + the mode's base id).
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        modes: Vec<PathBuf>,
+        #[arg(long)]
         out: PathBuf,
     },
     /// Load once, generate with modes A, switch to modes B in place, generate
@@ -573,6 +590,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::ImportLora { adapter, adapter_config, base, alpha, name, out } => {
+            let aext = adapter
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
             let aw = open_any(&adapter)?;
             let amap: HashMap<String, (Vec<usize>, Vec<f32>)> = {
                 let mut m = HashMap::new();
@@ -582,20 +604,79 @@ fn main() -> Result<()> {
                 }
                 m
             };
-            let alpha = match (alpha, adapter_config) {
-                (Some(a), _) => a,
-                (None, Some(cfg)) => {
-                    let text = std::fs::read_to_string(&cfg)
-                        .with_context(|| format!("reading {}", cfg.display()))?;
-                    let v: serde_json::Value =
-                        serde_json::from_str(&text).context("parsing adapter_config.json")?;
-                    v.get("lora_alpha")
-                        .and_then(|a| a.as_f64())
-                        .with_context(|| format!("adapter_config {} has no numeric lora_alpha (pass --alpha)", cfg.display()))? as f32
+            // GGUF adapters carry file alpha + arch in-band; PEFT needs
+            // --alpha/--adapter-config. An explicit --alpha always wins.
+            let mut patches = if aext == "gguf" {
+                if adapter_config.is_some() {
+                    anyhow::bail!("--adapter-config is PEFT-only; GGUF adapters carry adapter.lora.alpha in-file (override with --alpha)");
                 }
-                (None, None) => anyhow::bail!("need --alpha or --adapter-config with lora_alpha"),
+                let meta = weightsmithy_loader_gguf::read_adapter_meta(&adapter)?;
+                let file_alpha = match (alpha, meta.lora_alpha) {
+                    (Some(a), _) => {
+                        if !a.is_finite() {
+                            anyhow::bail!("--alpha must be finite, got {a}");
+                        }
+                        a
+                    }
+                    (None, Some(f)) => f,
+                    (None, None) => 0.0, // absent: import maps it to per-tensor rank
+                };
+                let mut patches = weightsmithy_modes::import_gguf_lora(&amap, file_alpha)?;
+                // Remap GGUF names to the base's naming (HF for safetensors).
+                let bw_probe = open_any(&base)?;
+                let bnames: std::collections::HashSet<String> =
+                    bw_probe.list_tensors().into_iter().map(|t| t.name).collect();
+                for p in &mut patches {
+                    if bnames.contains(&p.tensor) {
+                        continue;
+                    }
+                    if let Some(hf) = weightsmithy_modes::gguf_to_hf_adapter_name(&p.tensor) {
+                        if bnames.contains(&hf) {
+                            p.tensor = hf;
+                            continue;
+                        }
+                    }
+                    anyhow::bail!(
+                        "adapter tensor '{}' matches nothing in base {} (tried GGUF + HF names)",
+                        p.tensor,
+                        base.display()
+                    );
+                }
+                // Architecture guard when both sides are GGUF (same check
+                // llama.cpp enforces at load, but fail here with a clear path).
+                if let Some(aarch) = meta.architecture {
+                    let bext = base
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if bext == "gguf" {
+                        if let Some(barch) = weightsmithy_loader_gguf::read_general_arch(&base)? {
+                            if aarch != barch {
+                                anyhow::bail!(
+                                    "adapter arch '{aarch}' != base arch '{barch}' (wrong base model?)"
+                                );
+                            }
+                        }
+                    }
+                }
+                patches
+            } else {
+                let alpha = match (alpha, adapter_config) {
+                    (Some(a), _) => a,
+                    (None, Some(cfg)) => {
+                        let text = std::fs::read_to_string(&cfg)
+                            .with_context(|| format!("reading {}", cfg.display()))?;
+                        let v: serde_json::Value =
+                            serde_json::from_str(&text).context("parsing adapter_config.json")?;
+                        v.get("lora_alpha")
+                            .and_then(|a| a.as_f64())
+                            .with_context(|| format!("adapter_config {} has no numeric lora_alpha (pass --alpha)", cfg.display()))? as f32
+                    }
+                    (None, None) => anyhow::bail!("need --alpha or --adapter-config with lora_alpha"),
+                };
+                weightsmithy_modes::import_lora(&amap, alpha)?
             };
-            let patches = weightsmithy_modes::import_lora(&amap, alpha)?;
             let bw = open_any(&base)?;
             let bmap = load_base_map(bw.as_ref())?;
             // Validate every patch against the base it will apply to.
@@ -606,7 +687,7 @@ fn main() -> Result<()> {
                 p.validate(bdata.len())?;
             }
             let mut mode = weightsmithy_core::ModeFile::new(&name, &bw.base_id());
-            mode.patches = patches;
+            mode.patches = std::mem::take(&mut patches);
             weightsmithy_modes::save(&mode, &out)?;
             let bytes = std::fs::metadata(&out)?.len();
             println!(
@@ -616,6 +697,43 @@ fn main() -> Result<()> {
                 bw.base_id()
             );
             Ok(())
+        }
+        Cmd::ExportLora { base, modes, out } => {
+            #[cfg(feature = "llama")]
+            {
+                let mut loaded = Vec::new();
+                for p in &modes {
+                    loaded.push(weightsmithy_modes::load(p)?);
+                }
+                if loaded.iter().flat_map(|m| &m.patches).any(|p| {
+                    p.kind != weightsmithy_core::PatchKind::Lora
+                }) {
+                    anyhow::bail!(
+                        "export-lora only supports LoRA patches; split non-LoRA modes out first"
+                    );
+                }
+                let (loras, conflicts) = weightsmithy_llama::collect_lora(&loaded);
+                if loras.is_empty() {
+                    anyhow::bail!("no LoRA patches in {}", modes.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
+                }
+                let arch = weightsmithy_llama::gguf_arch(&base)?;
+                let rep = weightsmithy_llama::write_lora_adapter(&loras, &arch, &out)?;
+                for c in conflicts {
+                    eprintln!("conflict: {c}");
+                }
+                let bytes = std::fs::metadata(&out)?.len();
+                println!(
+                    "exported {} LoRA tensors (arch {arch}) -> {} ({bytes} bytes)",
+                    rep.len(),
+                    out.display()
+                );
+                Ok(())
+            }
+            #[cfg(not(feature = "llama"))]
+            {
+                let _ = (&base, &modes, &out);
+                anyhow::bail!("export-lora requires building with --features llama (shares the adapter writer with the llama backend)");
+            }
         }
         Cmd::LlamaSwitch { model, modes_a, modes_b, prompt, max_tokens, temperature, seed } => {
             #[cfg(feature = "llama")]

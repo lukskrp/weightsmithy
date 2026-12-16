@@ -44,6 +44,53 @@ fn read_content(path: &Path) -> Result<Content> {
     Content::read(&mut reader).with_context(|| format!("parsing GGUF {}", path.display()))
 }
 
+/// LoRA adapter file metadata (`general.type = "adapter"` files as written by
+/// the export side and by standard PEFT-to-GGUF converters).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdapterMeta {
+    /// `general.architecture` (must match the base model).
+    pub architecture: Option<String>,
+    /// File-level `adapter.lora.alpha` (`None` = absent; llama.cpp then
+    /// applies no file scaling, i.e. per-tensor `alpha = rank` on import).
+    pub lora_alpha: Option<f32>,
+}
+
+/// Read `general.architecture` from any GGUF file (`None` = absent).
+pub fn read_general_arch(path: &Path) -> Result<Option<String>> {
+    use candle_core::quantized::gguf_file::Value;
+    let content = read_content(path)?;
+    Ok(match content.metadata.get("general.architecture") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    })
+}
+
+/// Read adapter metadata from a GGUF file without loading tensors.
+pub fn read_adapter_meta(path: &Path) -> Result<AdapterMeta> {
+    use candle_core::quantized::gguf_file::Value;
+    let content = read_content(path)?;
+    let str_val = |key: &str| match content.metadata.get(key) {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let general_type = str_val("general.type");
+    if general_type.as_deref() != Some("adapter") {
+        anyhow::bail!(
+            "{} is not a GGUF adapter (general.type = {general_type:?}, expected \"adapter\")",
+            path.display()
+        );
+    }
+    let lora_alpha = match content.metadata.get("adapter.lora.alpha") {
+        None => None,
+        Some(Value::F32(v)) => Some(*v),
+        Some(other) => anyhow::bail!(
+            "{}: adapter.lora.alpha has unexpected type {other:?} (expected F32)",
+            path.display()
+        ),
+    };
+    Ok(AdapterMeta { architecture: str_val("general.architecture"), lora_alpha })
+}
+
 impl GgufWeights {
     pub fn open(path: &Path) -> Result<Self> {
         let base_id = format!("sha256:{}", sha256_file(path)?);

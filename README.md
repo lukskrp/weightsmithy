@@ -148,6 +148,23 @@ One-time downloads into `data/pretrained/smollm2-135M-instruct/` (gitignored):
 ./target/debug/weightsmithy verify data/pretrained/smollm2-135M-instruct/model.safetensors data/squad-lora.json --require-fidelity
 ```
 
+## Reproduce the export/import loop (GGUF adapter roundtrip)
+
+```sh
+# export: v2 LoRA mode -> standard llama.cpp adapter GGUF (needs --features llama build)
+./target/debug/weightsmithy export-lora --base data/pretrained/smollm2-135M/model-f16.gguf --modes data/real-terse-lora-f16.json --out /tmp/terse-export.gguf
+# import: GGUF adapter -> v2 mode (file alpha + arch read in-band, GGUF names
+# remapped to HF when the base is safetensors, arch mismatch refused)
+./target/debug/weightsmithy import-lora --adapter /tmp/terse-export.gguf --base data/pretrained/smollm2-135M/model-f16.gguf --name terse-lora-rt /tmp/terse-rt.json
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model-f16.gguf /tmp/terse-rt.json   # PASSES
+# roundtripped mode generates byte-identical tokens to the original via --backend llama
+```
+
+Scaling note (fixed 2026-12-16): llama.cpp applies `file_alpha/rank` itself at
+apply time (`get_scale`), so the exporter folds `alpha` — not `alpha/rank` —
+into B with file alpha 1.0. The old folding was off by 1/rank for rank > 1
+(rank-1 e2e proofs were unaffected, which is why it survived this long).
+
 ## Reproduce steer-add (runtime steering, no weight changes)
 
 ```sh

@@ -185,42 +185,9 @@ fn dequant_tensor(content: &Content, bytes: &[u8], name: &str) -> Result<Vec<f32
 }
 
 /// Map a base tensor name to the GGUF name llama.cpp expects in adapter files.
-/// HF Llama names (`model.layers.{i}.*`) map to GGUF names (`blk.{i}.*`);
-/// anything else passes through unchanged (works when modes were baked
-/// against a GGUF base, and fails loudly inside llama.cpp otherwise).
-pub fn gguf_adapter_name(name: &str) -> String {
-    // model.layers.{i}.self_attn.{q,k,v,o}_proj.weight -> blk.{i}.attn_{q,k,v,output}.weight
-    if let Some(rest) = name.strip_prefix("model.layers.") {
-        let mut it = rest.splitn(2, '.');
-        if let (Some(idx), Some(tail)) = (it.next(), it.next()) {
-            let mapped = match tail {
-                "self_attn.q_proj.weight" => Some(format!("blk.{idx}.attn_q.weight")),
-                "self_attn.k_proj.weight" => Some(format!("blk.{idx}.attn_k.weight")),
-                "self_attn.v_proj.weight" => Some(format!("blk.{idx}.attn_v.weight")),
-                "self_attn.o_proj.weight" => Some(format!("blk.{idx}.attn_output.weight")),
-                "mlp.gate_proj.weight" => Some(format!("blk.{idx}.ffn_gate.weight")),
-                "mlp.up_proj.weight" => Some(format!("blk.{idx}.ffn_up.weight")),
-                "mlp.down_proj.weight" => Some(format!("blk.{idx}.ffn_down.weight")),
-                "input_layernorm.weight" => Some(format!("blk.{idx}.attn_norm.weight")),
-                "post_attention_layernorm.weight" => Some(format!("blk.{idx}.ffn_norm.weight")),
-                _ => None,
-            };
-            if let Some(m) = mapped {
-                return m;
-            }
-        }
-    }
-    if name == "model.embed_tokens.weight" {
-        return "token_embd.weight".to_string();
-    }
-    if name == "model.norm.weight" {
-        return "output_norm.weight".to_string();
-    }
-    if name == "lm_head.weight" {
-        return "output.weight".to_string();
-    }
-    name.to_string()
-}
+/// Centralized in `weightsmithy_modes` (single source of truth; the import
+/// path uses the inverse there). Re-exported here for existing callers.
+pub use weightsmithy_modes::gguf_adapter_name;
 
 /// Read `general.architecture` from a GGUF file (needed for adapter metadata).
 pub fn gguf_arch(model: &Path) -> Result<String> {
@@ -274,12 +241,17 @@ pub struct AdapterTensor {
 
 /// Write a runtime LoRA adapter GGUF for llama.cpp (`general.type = "adapter"`).
 /// `arch` must match the base model (read it with [`gguf_arch`]).
-/// Per-patch alphas are folded into B (`B' = (alpha/rank) * B`) and the file
-/// alpha is 1.0, so the engine always applies with runtime scale 1.0 and the
-/// math matches `materialize_deltas` exactly. A/B keep HF (r,in)/(out,r) order;
-/// the writer emits file dims [in,r] / [r,out] as llama.cpp expects
-/// (candle writes dims reversed, which is exactly the GGUF file order here).
-/// Returns the written tensor base names.
+/// Per-patch alphas are folded into B (`B' = alpha * B`) and the file alpha
+/// is 1.0, so the engine always applies with runtime scale 1.0 and the math
+/// matches `materialize_deltas` exactly. Why `alpha`, not `alpha/rank`:
+/// llama.cpp itself multiplies by `file_alpha/rank` at apply time
+/// (`llama_adapter_lora_weight::get_scale`: `adapter_scale * alpha / rank`),
+/// so folding `alpha/rank` would double-divide by rank for rank > 1.
+/// A/B keep HF (r,in)/(out,r) order; the writer emits file dims [in,r] /
+/// [r,out] as llama.cpp expects (candle writes dims reversed, which is
+/// exactly the GGUF file order here). Returns the written tensor base names.
+/// The inverse is `weightsmithy_modes::import_gguf_lora` (file alpha becomes
+/// the patch alpha), which roundtrips this layout with identical math.
 pub fn write_lora_adapter(
     patches: &[&TensorPatch],
     arch: &str,
@@ -308,9 +280,10 @@ pub fn write_lora_adapter(
             anyhow::bail!("adapter writer: tensor '{}' has ragged LoRA factors", p.tensor);
         }
         let base = gguf_adapter_name(&p.tensor);
-        // Fold (alpha/rank) into B so file alpha stays 1.0.
-        let scale = (l.alpha as f64) / (l.rank as f64);
-        let b_scaled: Vec<f32> = l.b.iter().map(|x| (*x as f64 * scale) as f32).collect();
+        let base = gguf_adapter_name(&p.tensor);
+        // Fold alpha into B so file alpha 1.0 reproduces the v2 delta exactly
+        // (llama.cpp divides by rank itself at apply time).
+        let b_scaled: Vec<f32> = l.b.iter().map(|x| x * l.alpha).collect();
         let a_t = Tensor::from_vec(l.a.clone(), (l.rank, inn), &dev)
             .with_context(|| format!("adapter writer: A for '{base}'"))?;
         let b_t = Tensor::from_vec(b_scaled, (outn, l.rank), &dev)
@@ -362,8 +335,9 @@ fn check_modes(gguf: &Path, modes: &[ModeFile]) -> Result<String> {
 }
 
 /// Collect LoRA patches across modes in order, last-wins per tensor,
-/// with a conflict log mirroring `apply_stack`.
-fn collect_lora<'a>(modes: &'a [ModeFile]) -> (Vec<&'a TensorPatch>, Vec<String>) {
+/// with a conflict log mirroring `apply_stack`. Public for the `export-lora`
+/// CLI command, which writes the same collection the engine would apply.
+pub fn collect_lora<'a>(modes: &'a [ModeFile]) -> (Vec<&'a TensorPatch>, Vec<String>) {
     use std::collections::{BTreeMap, HashSet};
     let mut seen: HashSet<String> = HashSet::new();
     let mut order: Vec<&'a TensorPatch> = Vec::new();
@@ -924,23 +898,13 @@ mod tests {
 
     #[test]
     fn gguf_adapter_name_maps_llama_names() {
+        // Canonical mapping now lives in weightsmithy-modes (import side uses
+        // the inverse); the llama crate re-exports it. Spot-check here.
         assert_eq!(
             gguf_adapter_name("model.layers.5.self_attn.q_proj.weight"),
             "blk.5.attn_q.weight"
         );
-        assert_eq!(
-            gguf_adapter_name("model.layers.0.mlp.down_proj.weight"),
-            "blk.0.ffn_down.weight"
-        );
-        assert_eq!(
-            gguf_adapter_name("model.layers.12.post_attention_layernorm.weight"),
-            "blk.12.ffn_norm.weight"
-        );
-        assert_eq!(gguf_adapter_name("model.embed_tokens.weight"), "token_embd.weight");
-        assert_eq!(gguf_adapter_name("model.norm.weight"), "output_norm.weight");
         assert_eq!(gguf_adapter_name("lm_head.weight"), "output.weight");
-        // Passthrough for already-GGUF or unknown names (llama errors loudly if wrong).
-        assert_eq!(gguf_adapter_name("blk.3.attn_k.weight"), "blk.3.attn_k.weight");
         assert_eq!(gguf_adapter_name("other.weight"), "other.weight");
     }
 
@@ -1020,12 +984,58 @@ mod tests {
         // which is exactly what llama.cpp expects (ne[0] = contracting dim).
         assert_eq!(a_info.shape.dims(), &[2, 3]);
         assert_eq!(b_info.shape.dims(), &[4, 2]);
-        // B was prescaled by alpha/rank = 2: values doubled.
+        // B was prescaled by alpha = 4 (llama.cpp divides by rank itself at
+        // apply time, so folding alpha/rank here would double-divide).
         let qa = read_named(&out, "blk.0.ffn_down.weight.lora_a");
         let qb = read_named(&out, "blk.0.ffn_down.weight.lora_b");
         assert_eq!(qa, a);
         for (got, want) in qb.iter().zip(b.iter()) {
-            assert!((got - 2.0 * want).abs() < 1e-5, "got {got}, want {}", 2.0 * want);
+            assert!((got - 4.0 * want).abs() < 1e-5, "got {got}, want {}", 4.0 * want);
+        }
+    }
+
+    #[test]
+    fn adapter_export_import_roundtrips_math() {
+        use weightsmithy_core::{ModeFile, TensorPatch};
+        // Rank-2 patch with a non-trivial alpha: the exact case the old
+        // (alpha/rank)-folding got wrong.
+        let a = vec![0.5, -0.25, 0.125, 0.75, -0.5, 0.25];
+        let b = vec![1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 1.5, -1.5];
+        let p = TensorPatch::lora("model.layers.0.mlp.down_proj.weight", 2, 4.0, a, b);
+        let dir = std::env::temp_dir().join("weightsmithy-llama-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("adap-rt.gguf");
+        write_lora_adapter(&[&p], "llama", &out).unwrap();
+        // Read back through the same view the import path uses (logical
+        // shapes + flat f32, as the GGUF loader reports them).
+        let mut map = std::collections::HashMap::new();
+        for name in [
+            "blk.0.ffn_down.weight.lora_a",
+            "blk.0.ffn_down.weight.lora_b",
+        ] {
+            let f = std::fs::File::open(&out).unwrap();
+            let content = candle_core::quantized::gguf_file::Content::read(
+                &mut std::io::BufReader::new(&f),
+            )
+            .unwrap();
+            let shape: Vec<usize> = content.tensor_infos[name].shape.dims().to_vec();
+            map.insert(name.to_string(), (shape, read_named(&out, name)));
+        }
+        let back = weightsmithy_modes::import_gguf_lora(&map, 1.0).unwrap();
+        assert_eq!(back.len(), 1);
+        // Same base tensor (GGUF naming), same rank; file alpha 1.0 becomes
+        // the patch alpha.
+        assert_eq!(back[0].tensor, "blk.0.ffn_down.weight");
+        assert_eq!(back[0].lora.as_ref().unwrap().rank, 2);
+        assert_eq!(back[0].lora.as_ref().unwrap().alpha, 1.0);
+        // Identical math: materialized deltas agree exactly (llama.cpp applies
+        // file_alpha/rank = 1/2 to the file's B' = alpha*B, i.e. (alpha/rank)*B@A).
+        let base_w = vec![0.1f32; 12];
+        let d0 = weightsmithy_core::materialize_deltas(&base_w, &p, "orig").unwrap();
+        let d1 = weightsmithy_core::materialize_deltas(&base_w, &back[0], "rt").unwrap();
+        assert_eq!(d0.len(), d1.len());
+        for (x, y) in d0.iter().zip(d1.iter()) {
+            assert!((x - y).abs() < 1e-6, "got {x} vs {y}");
         }
     }
 

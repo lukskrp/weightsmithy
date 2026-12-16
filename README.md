@@ -245,6 +245,10 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 # byte-for-byte identical tokens to the rematerialized path on the same edit:
 ./target/debug/weightsmithy bake-mode data/pretrained/smollm2-135M/model-f16.gguf data/real-dir.layer5.json --tensor blk.5.ffn_down.weight --alpha 1.0 --as-lora --name terse-lora-f16 data/real-terse-lora-f16.json
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes data/real-terse-lora-f16.json
+# live switching: load once, generate, switch in place, generate again.
+# adapter->adapter needs no model reload (~3.8s adapter init, 384-byte file,
+# vs ~8.2s rematerialize+reload of the 271MB base on the byte path):
+./target/debug/weightsmithy llama-switch --model data/pretrained/smollm2-135M/model-f16.gguf --prompt "Answer tersely: photosynthesis." --max-tokens 24 --modes-b data/real-terse-lora-f16.json
 # K-quant boundary LIFTED: direction/LoRA/sparse modes apply to quantized tensors via
 # dequantize→patch→requant (see M3 section above for the late-diverging proof); the
 # verify norm-drift gate is the guard — measure, don't assume

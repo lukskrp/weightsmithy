@@ -111,6 +111,25 @@ enum Cmd {
         name: String,
         out: PathBuf,
     },
+    /// Load once, generate with modes A, switch to modes B in place, generate
+    /// again. Exercises LlamaEngine::reload live (adapter switches need no
+    /// model reload; byte-path switches rematerialize). Reports timings.
+    LlamaSwitch {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        modes_a: Vec<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        modes_b: Vec<PathBuf>,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Measure a mode's behavior preservation: greedy agreement + perplexity drift (M4).
     Fidelity {
         #[arg(long)]
@@ -597,6 +616,47 @@ fn main() -> Result<()> {
                 bw.base_id()
             );
             Ok(())
+        }
+        Cmd::LlamaSwitch { model, modes_a, modes_b, prompt, max_tokens, temperature, seed } => {
+            #[cfg(feature = "llama")]
+            {
+                use weightsmithy_engine::InferenceEngine;
+                use weightsmithy_llama::LlamaEngine;
+                let load_set = |ps: &[PathBuf]| -> Result<Vec<weightsmithy_core::ModeFile>> {
+                    let mut out = Vec::new();
+                    for p in ps {
+                        out.push(weightsmithy_modes::load(p)?);
+                    }
+                    Ok(out)
+                };
+                let a = load_set(&modes_a)?;
+                let b = load_set(&modes_b)?;
+                let mut eng = LlamaEngine::load(&model, &a, seed, 2048)?;
+                let t0 = std::time::Instant::now();
+                let out_a = eng.generate(&prompt, max_tokens, temperature)?;
+                let gen_a_ms = t0.elapsed().as_millis();
+                let t1 = std::time::Instant::now();
+                let conflicts = eng.switch_modes(&b)?;
+                let switch_ms = t1.elapsed().as_millis();
+                let t2 = std::time::Instant::now();
+                let out_b = eng.generate(&prompt, max_tokens, temperature)?;
+                let gen_b_ms = t2.elapsed().as_millis();
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "prompt": prompt,
+                    "gen_a_ms": gen_a_ms,
+                    "switch_ms": switch_ms,
+                    "gen_b_ms": gen_b_ms,
+                    "before": out_a,
+                    "conflicts": conflicts,
+                    "after": out_b,
+                }))?);
+                Ok(())
+            }
+            #[cfg(not(feature = "llama"))]
+            {
+                let _ = (&model, &modes_a, &modes_b, &prompt, &max_tokens, &temperature, &seed);
+                anyhow::bail!("llama-switch requires building with --features llama (pulls the C++ toolchain)");
+            }
         }
         Cmd::Fidelity { model, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach } => {
             anyhow::ensure!(!prompts.is_empty(), "need at least one --prompts entry");

@@ -24,8 +24,19 @@ BIN_DIR = PYDIR / "weightsmithy" / "_bin"
 EXE = "weightsmithy.exe" if os.name == "nt" else "weightsmithy"
 
 
+def _pick_soname(names) -> str:
+    """Shortest versioned (*.so.*) name in a symlink chain is the SONAME."""
+    versioned = [n for n in names if ".so." in n]
+    return min(versioned, key=len) if versioned else names[0]
+
+
 def _cuda_runtime_libs(env) -> list:
-    """Locate CUDA runtime libraries to bundle (cublas family)."""
+    """Locate CUDA runtime libraries to bundle (cublas family).
+
+    Returns (source_path, dest_name) pairs. On Linux the toolkit ships
+    symlink chains (libcublas.so -> .so.12 -> .so.12.x.y real file); bundle
+    one copy per real library under its SONAME (the name the loader needs).
+    """
     cuda_path = env.get("CUDA_PATH")
     roots = []
     if cuda_path:
@@ -48,7 +59,12 @@ def _cuda_runtime_libs(env) -> list:
             found.extend(sorted(d.glob(pat)))
         if found:
             break
-    return found
+    if os.name == "nt":
+        return [(p, p.name) for p in found]
+    groups = {}
+    for p in found:
+        groups.setdefault(p.resolve(), []).append(p.name)
+    return [(real, _pick_soname(names)) for real, names in sorted(groups.items())]
 
 
 def main() -> int:
@@ -96,12 +112,11 @@ def main() -> int:
         libs = _cuda_runtime_libs(env)
         if not libs:
             raise SystemExit("cuda flavor: no CUDA runtime libs found (set CUDA_PATH)")
-        for lib in libs:
-            # Skip symlinked version chains' duplicates by real filename.
-            target = BIN_DIR / lib.name
+        for lib, dest_name in libs:
+            target = BIN_DIR / dest_name
             if not target.exists():
                 shutil.copy2(lib, target)
-                print(f"bundled CUDA lib {lib.name} ({lib.stat().st_size // (1024*1024)} MB)", flush=True)
+                print(f"bundled CUDA lib {dest_name} ({lib.stat().st_size // (1024*1024)} MB)", flush=True)
     dist = PYDIR / "dist"
     dist.mkdir(exist_ok=True)
     wheel_cmd = [sys.executable, "-m", "pip", "wheel", str(PYDIR), "-w", str(dist), "--no-deps"]

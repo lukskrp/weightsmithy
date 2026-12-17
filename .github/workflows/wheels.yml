@@ -13,12 +13,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-        flavor: [core, llama, cuda]
-        exclude:
-          # CUDA is unavailable on Apple Silicon runners.
-          - os: macos-latest
+        include:
+          - os: windows-latest
+            flavor: core
+          - os: windows-latest
+            flavor: llama
+          # CUDA 12.8's VS integration supports VS2022 only; windows-latest
+          # is now VS2026 (needs CUDA 13.2+). Pin the cuda job to VS2022.
+          - os: windows-2022
             flavor: cuda
+          - os: ubuntu-latest
+            flavor: core
+          - os: ubuntu-latest
+            flavor: llama
+          # ubuntu-latest is now 26.04, whose NVIDIA repo has no CUDA 12.8
+          # packages ("Unable to locate package cuda-12-8"). Pin 24.04.
+          - os: ubuntu-24.04
+            flavor: cuda
+          - os: macos-latest
+            flavor: core
+          - os: macos-latest
+            flavor: llama
+          # No macOS cuda job: CUDA is unavailable on Apple Silicon.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,6 +63,10 @@ jobs:
         with:
           cuda: '12.8.0'
           method: 'network'
+      - name: Show CUDA version (cuda flavor)
+        if: matrix.flavor == 'cuda'
+        shell: bash
+        run: nvcc --version
       - name: Build wheel with bundled CLI binary
         shell: bash
         run: |

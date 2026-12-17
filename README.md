@@ -308,6 +308,24 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Write a haiku about the sea:" --max-tokens 40 --modes data/olmoe-exp37-half.json,data/olmoe-exp-proof-tiny.json  # C: byte path, half strength
 ```
 
+## Reproduce Phase 3 (diff-recipe: original -> finetune)
+
+```sh
+# exact recovery: a known rank-1 LoRA finetune is recovered at rel err ~3e-7 (unit-tested
+# in core/modes; e2e verified by materializing data/real-terse-lora.json into a tuned
+# safetensors copy and diffing it back — verify PASSED on the recovered mode).
+# real pair, safetensors (committed report: data/diff-recipe-smollm2-report.json):
+#   tol 0.05 -> REFUSED by the 100 MB budget (40 patches fit, 232 refused) — a full
+#   instruct finetune is not a small edit. tol 0.25 -> complete approximate recipe
+#   (272 rank-1/8 LoRA patches, median rel err 0.91: rank-8 captures ~17% energy).
+./target/debug/weightsmithy diff-recipe --base data/pretrained/smollm2-135M/model.safetensors --tuned data/pretrained/smollm2-135M-instruct/model.safetensors --name smollm2-instruct-recipe --max-rel-err 0.25 --emit-script reproduce.sh /tmp/smollm2-instruct-mode.json
+# real MoE pair, GGUF F16 (base: allenai/OLMoE-1B-7B-0924-GGUF olmoe-1b-7b-0924-f16.gguf,
+# sha256:89342470…395b9; tuned: bartowski Instruct F16 above). Layer-5 filtered run:
+# 196/196 patches (attention + all 192 expert slices), 0 refused, median rel err 0.978
+# (rank-8 captures ~4% energy) — same honest answer. Report: data/diff-recipe-olmoe-layer5-report.json
+./target/debug/weightsmithy diff-recipe --base data/pretrained/olmoe-1b-7b/olmoe-1b-7b-0924-f16.gguf --tuned data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --name olmoe-layer5-recipe --tensors blk.5.attn_q.weight,blk.5.attn_k.weight,blk.5.attn_v.weight,blk.5.attn_output.weight,blk.5.ffn_down_exps,blk.5.ffn_gate_exps,blk.5.ffn_up_exps --emit-script reproduce.sh /tmp/olmoe-layer5-mode.json
+```
+
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)
 
 ```sh

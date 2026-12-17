@@ -830,6 +830,294 @@ pub fn lora_folds(weights_len: usize, lora: &LoraData) -> Option<usize> {
     Some(weights_len / (inn * out))
 }
 
+/// One truncated-SVD LoRA factorization of a dense delta:
+/// `delta ≈ B @ A` with `A: (rank, in)`, `B: (out, rank)` (alpha = rank at
+/// the patch layer, i.e. scale 1.0 — see `TensorPatch::lora` callers).
+/// `rel_err` is the estimated Frobenius residual fraction from the captured
+/// singular energy (exact for exact low-rank deltas).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraFit {
+    pub rank: usize,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub rel_err: f32,
+}
+
+/// Deterministic xorshift64* PRNG (fixed seed: fits are reproducible).
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+    fn uniform(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn gauss(&mut self) -> f64 {
+        // Box-Muller (one spare discarded; determinism over speed).
+        let u1 = self.uniform().max(1e-300);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+}
+
+/// `C = A @ B` for row-major f64 matrices (A: m×n, B: n×k).
+fn matmul_f64(a: &[f64], m: usize, n: usize, b: &[f64], k: usize) -> Vec<f64> {
+    let mut c = vec![0.0f64; m * k];
+    for i in 0..m {
+        let arow = &a[i * n..(i + 1) * n];
+        let crow = &mut c[i * k..(i + 1) * k];
+        for (j, &av) in arow.iter().enumerate() {
+            if av == 0.0 {
+                continue;
+            }
+            let brow = &b[j * k..(j + 1) * k];
+            for t in 0..k {
+                crow[t] += av * brow[t];
+            }
+        }
+    }
+    c
+}
+
+/// `C = Aᵀ @ B` (A: m×n, B: m×k → C: n×k).
+fn matmul_t_f64(a: &[f64], m: usize, n: usize, b: &[f64], k: usize) -> Vec<f64> {
+    let mut c = vec![0.0f64; n * k];
+    for i in 0..m {
+        let arow = &a[i * n..(i + 1) * n];
+        let brow = &b[i * k..(i + 1) * k];
+        for j in 0..n {
+            let av = arow[j];
+            if av == 0.0 {
+                continue;
+            }
+            let crow = &mut c[j * k..(j + 1) * k];
+            for t in 0..k {
+                crow[t] += av * brow[t];
+            }
+        }
+    }
+    c
+}
+
+/// Thin QR by modified Gram–Schmidt (twice = reorthogonalized) for a
+/// row-major m×k matrix. Columns that collapse get zeroed (rank-deficient).
+fn qr_thin_f64(a: &[f64], m: usize, k: usize) -> Vec<f64> {
+    let mut q = vec![0.0f64; m * k];
+    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(k);
+    for col in 0..k {
+        let mut v: Vec<f64> = (0..m).map(|i| a[i * k + col]).collect();
+        for _pass in 0..2 {
+            for prev in &cols {
+                let d: f64 = v.iter().zip(prev.iter()).map(|(x, y)| x * y).sum();
+                for i in 0..m {
+                    v[i] -= d * prev[i];
+                }
+            }
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 1e-14 {
+            for i in 0..m {
+                v[i] /= norm;
+            }
+        } else {
+            v.iter_mut().for_each(|x| *x = 0.0);
+        }
+        for i in 0..m {
+            q[i * k + col] = v[i];
+        }
+        cols.push(v);
+    }
+    q
+}
+
+/// Eigendecomposition of a small symmetric PSD matrix by cyclic Jacobi.
+/// Returns (eigenvalues descending, eigenvectors as columns V[row][col]).
+fn jacobi_eigh_f64(g: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = g.to_vec();
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    let idx = |i: usize, j: usize| i * n + j;
+    for _sweep in 0..100 {
+        let mut off = 0.0f64;
+        let mut diag_max = 0.0f64;
+        for i in 0..n {
+            diag_max = diag_max.max(a[idx(i, i)].abs());
+            for j in (i + 1)..n {
+                off += a[idx(i, j)] * a[idx(i, j)];
+            }
+        }
+        if off.sqrt() <= 1e-13 * (diag_max + 1e-300) {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[idx(p, q)];
+                if apq.abs() <= 1e-16 * (a[idx(p, p)].abs() + a[idx(q, q)].abs() + 1e-300) {
+                    continue;
+                }
+                let app = a[idx(p, p)];
+                let aqq = a[idx(q, q)];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                // A := Jᵀ A J (only rows/cols p,q change).
+                for k in 0..n {
+                    if k != p && k != q {
+                        let akp = a[idx(k, p)];
+                        let akq = a[idx(k, q)];
+                        a[idx(k, p)] = c * akp - s * akq;
+                        a[idx(p, k)] = a[idx(k, p)];
+                        a[idx(k, q)] = s * akp + c * akq;
+                        a[idx(q, k)] = a[idx(k, q)];
+                    }
+                }
+                a[idx(p, p)] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+                a[idx(q, q)] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+                a[idx(p, q)] = 0.0;
+                a[idx(q, p)] = 0.0;
+                // V := V J (columns p,q).
+                for k in 0..n {
+                    let vkp = v[idx(k, p)];
+                    let vkq = v[idx(k, q)];
+                    v[idx(k, p)] = c * vkp - s * vkq;
+                    v[idx(k, q)] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&x, &y| a[idx(y, y)].partial_cmp(&a[idx(x, x)]).unwrap_or(std::cmp::Ordering::Equal));
+    let vals: Vec<f64> = order.iter().map(|&i| a[idx(i, i)].max(0.0)).collect();
+    let mut vecs = vec![0.0f64; n * n];
+    for (new_col, &old_col) in order.iter().enumerate() {
+        for row in 0..n {
+            vecs[row * n + new_col] = v[row * n + old_col];
+        }
+    }
+    (vals, vecs)
+}
+
+/// Randomized truncated-SVD LoRA fits of a dense delta (`out×inn` row-major)
+/// at each requested rank (capped by min(out,inn) and the sketch width).
+/// Deterministic (fixed-seed sketch). Exact (rel_err < 1e-5) whenever the
+/// sketch captures the column space, in particular for deltas of rank
+/// ≤ max(requested ranks).
+pub fn fit_lora_candidates(
+    delta: &[f32],
+    out: usize,
+    inn: usize,
+    ranks: &[usize],
+) -> Result<Vec<LoraFit>> {
+    anyhow::ensure!(out > 0 && inn > 0, "fit_lora_candidates: degenerate shape {out}x{inn}");
+    anyhow::ensure!(delta.len() == out * inn, "fit_lora_candidates: delta len {} != {out}x{inn}", delta.len());
+    let total: f64 = delta.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    if total == 0.0 || ranks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let d: Vec<f64> = delta.iter().map(|&x| x as f64).collect();
+    let max_rank = *ranks.iter().max().unwrap();
+    let mind = out.min(inn);
+    let l = (max_rank + 4).min(mind).max(max_rank.min(mind));
+    // Sketch Ω (inn×l), Y = ΔΩ, one power iteration with reorthogonalization.
+    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let omega: Vec<f64> = (0..inn * l).map(|_| rng.gauss()).collect();
+    let y = matmul_f64(&d, out, inn, &omega, l);
+    let mut q = qr_thin_f64(&y, out, l);
+    {
+        let z = matmul_t_f64(&d, out, inn, &q, l);
+        let zq = qr_thin_f64(&z, inn, l);
+        let y2 = matmul_f64(&d, out, inn, &zq, l);
+        q = qr_thin_f64(&y2, out, l);
+    }
+    // B = QᵀΔ (l×inn); Gram eigendecomposition gives singular values/vectors.
+    let bqt = matmul_f64(&transpose_f64(&q, out, l), l, out, &d, inn);
+    let gram = matmul_f64(&bqt, l, inn, &transpose_f64(&bqt, l, inn), l);
+    let (eigvals, eigvecs) = jacobi_eigh_f64(&gram, l);
+    // UtB = Vᵀ B (l×inn): rows are Σ·Vᵀ (the A factors).
+    let utb = matmul_f64(&transpose_f64(&eigvecs, l, l), l, l, &bqt, inn);
+    let mut fits = Vec::new();
+    let mut sorted_ranks: Vec<usize> = ranks.to_vec();
+    sorted_ranks.sort_unstable();
+    sorted_ranks.dedup();
+    for &r in &sorted_ranks {
+        if r == 0 || r > l || r > mind {
+            continue;
+        }
+        let captured: f64 = eigvals[..r].iter().sum();
+        let rel = ((total - captured).max(0.0) / total).sqrt();
+        // B_lora = Q · V[:, :r] (out×r).
+        let vcols: Vec<f64> = (0..out * r).map(|idx| {
+            let i = idx / r;
+            let kk = idx % r;
+            (0..l).map(|t| q[i * l + t] * eigvecs[t * l + kk]).sum::<f64>()
+        }).collect();
+        let a_fit: Vec<f32> = utb[..r * inn].iter().map(|&x| x as f32).collect();
+        let b_fit: Vec<f32> = vcols.iter().map(|&x| x as f32).collect();
+        fits.push(LoraFit { rank: r, a: a_fit, b: b_fit, rel_err: rel as f32 });
+    }
+    Ok(fits)
+}
+
+fn transpose_f64(a: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    let mut t = vec![0.0f64; rows * cols];
+    for i in 0..rows {
+        for j in 0..cols {
+            t[j * rows + i] = a[i * cols + j];
+        }
+    }
+    t
+}
+
+/// One sparse top-k fit: largest-|Δ| entries capturing all but `rel_err`
+/// (Frobenius fraction) of the delta energy. Indices sorted ascending.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseFit {
+    pub indices: Vec<u64>,
+    pub deltas: Vec<f32>,
+    pub rel_err: f32,
+}
+
+/// Smallest top-k (by |value|) whose residual Frobenius fraction is ≤ `tol`.
+/// Always exists (k = nnz gives 0); callers budget-check the size.
+pub fn fit_sparse_topk(delta: &[f32], tol: f32) -> SparseFit {
+    let total: f64 = delta.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    if total == 0.0 || tol >= 1.0 {
+        return SparseFit { indices: Vec::new(), deltas: Vec::new(), rel_err: if total == 0.0 { 0.0 } else { 1.0 } };
+    }
+    // u32 indices (numel > u32::MAX is out of memory long before this point).
+    let mut order: Vec<u32> = delta.iter().enumerate()
+        .filter(|(_, &x)| x != 0.0)
+        .map(|(i, _)| i as u32)
+        .collect();
+    order.sort_unstable_by(|&a, &b| {
+        delta[b as usize].abs().partial_cmp(&delta[a as usize].abs()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let target_captured = total * (1.0 - (tol as f64) * (tol as f64));
+    let mut captured = 0.0f64;
+    let mut k = 0usize;
+    while k < order.len() && captured < target_captured {
+        let v = delta[order[k] as usize] as f64;
+        captured += v * v;
+        k += 1;
+    }
+    let mut chosen: Vec<(u64, f32)> = order[..k].iter().map(|&i| (i as u64, delta[i as usize])).collect();
+    chosen.sort_by_key(|&(i, _)| i);
+    let rel = ((total - captured).max(0.0) / total).sqrt();
+    SparseFit {
+        indices: chosen.iter().map(|&(i, _)| i).collect(),
+        deltas: chosen.iter().map(|&(_, v)| v).collect(),
+        rel_err: rel as f32,
+    }
+}
+
 /// Materialize any patch kind into a dense delta vector over `base`.
 /// Used by load-time application and by the verify gate's drift math.
 pub fn materialize_deltas(base: &[f32], p: &TensorPatch, mode_name: &str) -> Result<Vec<f32>> {
@@ -1352,6 +1640,51 @@ mod tests {
         let touched = apply_mode(&mut w, &mode).unwrap();
         assert_eq!(touched, vec![("m".to_string(), 4)]);
         assert_eq!(w["m"], vec![5.0, 6.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn fit_lora_recovers_exact_low_rank() {
+        // Delta = B0@A0 exactly (rank 2), 6x5.
+        let a0 = vec![1.0f32, 0.0, 2.0, -1.0, 0.5, 0.0, 1.0, 1.0, -2.0, 0.0];
+        let b0 = vec![1.0f32, 2.0, 0.0, -1.0, 3.0, 0.0, 2.0, -1.0, 1.0, 1.0, -2.0, 0.0];
+        let (out, inn) = (6usize, 5usize);
+        let mut delta = vec![0.0f32; out * inn];
+        for i in 0..out {
+            for j in 0..inn {
+                delta[i * inn + j] = b0[i * 2] * a0[j] + b0[i * 2 + 1] * a0[5 + j];
+            }
+        }
+        let fits = fit_lora_candidates(&delta, out, inn, &[1, 2, 4]).unwrap();
+        assert_eq!(fits.len(), 3);
+        let total: f64 = delta.iter().map(|&x| (x as f64).powi(2)).sum();
+        for f in &fits {
+            // Materialize B@A (alpha=rank => scale 1) and measure exactly.
+            let l = LoraData { rank: f.rank, alpha: f.rank as f32, a: f.a.clone(), b: f.b.clone() };
+            let rec = lora_deltas(out * inn, &l).unwrap();
+            let resid: f64 = rec.iter().zip(delta.iter()).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+            let exact_rel = (resid / total).sqrt() as f32;
+            assert!(exact_rel <= f.rel_err + 0.05, "rank {} exact {exact_rel} vs est {}", f.rank, f.rel_err);
+            if f.rank >= 2 {
+                assert!(exact_rel < 1e-4, "rank {} exact rel {exact_rel}", f.rank);
+            }
+        }
+        // Rank-1 residual must be large (delta is genuinely rank 2).
+        assert!(fits[0].rel_err > 0.1);
+    }
+
+    #[test]
+    fn fit_sparse_topk_captures_energy() {
+        let delta = vec![3.0f32, 0.0, 4.0, 0.0, 0.0, 12.0];
+        let f = fit_sparse_topk(&delta, 0.6);
+        // Energies: 9+16+144=169. k=1 (12) -> resid sqrt(25/169)=0.385 <= 0.6.
+        assert_eq!(f.indices, vec![5]);
+        assert_eq!(f.deltas, vec![12.0]);
+        assert!((f.rel_err - 0.3846).abs() < 0.01);
+        let f0 = fit_sparse_topk(&delta, 0.0);
+        assert_eq!(f0.indices.len(), 3);
+        assert_eq!(f0.rel_err, 0.0);
+        let fz = fit_sparse_topk(&[0.0, 0.0], 0.1);
+        assert!(fz.indices.is_empty() && fz.rel_err == 0.0);
     }
 
     #[test]

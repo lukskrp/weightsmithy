@@ -448,6 +448,515 @@ pub fn import_gguf_lora(
     Ok(patches)
 }
 
+// ---------------------------------------------------------------------------
+// diff-recipe: original -> finetune recipe (Phase 3)
+// ---------------------------------------------------------------------------
+
+/// Options for `diff_slice` / the `diff-recipe` command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiffOptions {
+    /// Target residual fraction ||Δ−fit|| / ||Δ|| per tensor.
+    pub max_rel_err: f32,
+    /// LoRA ranks to try, in ascending order (best meeting tol wins by size).
+    pub ranks: Vec<usize>,
+    /// Total estimated mode bytes budget (JSON-estimate based).
+    pub max_bytes: u64,
+    /// Noise-floor multiplier: skip tensors whose Δ is within this multiple
+    /// of the estimated requant/roundtrip noise (see `quant_noise_rel`).
+    pub noise_mult: f32,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self { max_rel_err: 0.05, ranks: vec![1, 2, 4, 8], max_bytes: 100_000_000, noise_mult: 1.0 }
+    }
+}
+
+/// Per-tensor outcome row of a diff recipe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiffTensorReport {
+    /// Patch tensor name (base naming; `.E{n}` for per-expert slices).
+    pub tensor: String,
+    /// Grouping name (stack name for expert slices, else the tensor itself).
+    pub group: String,
+    /// "lora" | "sparse" | "unchanged" | "refused".
+    pub kind: String,
+    pub rank: Option<usize>,
+    /// Exact residual fraction ||Δ−fit|| / ||Δ|| (1.0 = emitted nothing).
+    pub rel_err: f32,
+    /// ||Δ|| / ||base|| for this slice.
+    pub delta_rel_base: f32,
+    /// Estimated requant/roundtrip noise floor (relative), for honesty.
+    pub noise_rel: f32,
+    /// Estimated serialized patch bytes (JSON estimate, budget accounting).
+    pub bytes_est: u64,
+    pub within_tol: bool,
+    pub passed: bool,
+    pub note: String,
+}
+
+/// Whole-recipe report emitted by `diff-recipe`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiffRecipeReport {
+    pub mode: String,
+    pub base_id: String,
+    pub tuned_id: String,
+    pub tensors: Vec<DiffTensorReport>,
+    /// Tensors present on only one side (or unresolvable layouts).
+    pub unmatched: Vec<String>,
+    pub passed: bool,
+    pub refused: usize,
+    pub total_bytes_est: u64,
+}
+
+/// One slice-aligned unit of work for the CLI executor: fetch both slices,
+/// fit, done. `*_expert` is `Some(e)` when the fetch tensor is a stacked
+/// GGUF tensor that must be sliced; `None` when the fetch tensor already
+/// is the slice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffSlice {
+    pub patch_name: String,
+    pub group: String,
+    pub base_tensor: String,
+    pub tuned_tensor: String,
+    pub base_expert: Option<usize>,
+    pub tuned_expert: Option<usize>,
+    pub base_dims: Vec<usize>,
+    pub tuned_dims: Vec<usize>,
+    pub out: usize,
+    pub inn: usize,
+    pub experts: usize,
+    pub base_dtype: String,
+    pub tuned_dtype: String,
+}
+
+/// Heuristic requant/roundtrip noise floor (relative L2) by dtype name, as
+/// reported by the loaders (`F32`, `BF16`, `Q8_0`, `Q4K`, ...). This is an
+/// honesty yardstick ("Δ smaller than this is shimmer"), not a guarantee.
+pub fn quant_noise_rel(dtype: &str) -> f32 {
+    let d = dtype.to_ascii_uppercase();
+    if d == "F32" {
+        0.0
+    } else if d.contains("BF16") {
+        0.004
+    } else if d.contains("F16") {
+        0.001
+    } else if d.contains("Q8") {
+        0.004
+    } else if d.contains("Q4") || d.contains("Q5") {
+        0.02
+    } else if d.contains('K') {
+        0.03
+    } else if d.starts_with('Q') {
+        0.01
+    } else {
+        0.0
+    }
+}
+
+fn est_lora_bytes(rank: usize, inn: usize, out: usize) -> u64 {
+    // JSON floats run ~18 bytes each serialized (measured: 4.0M floats ->
+    // 67.6 MB mode file); conservative on purpose.
+    (rank * (inn + out)) as u64 * 18 + 256
+}
+fn est_sparse_bytes(k: usize) -> u64 {
+    k as u64 * 24 + 256
+}
+
+/// Fit one dense slice (Δ = tuned − base, `out×inn` row-major): choose the
+/// smallest representation meeting `max_rel_err` (LoRA-SVD or sparse top-k),
+/// else the best approximate fit within `remaining_bytes`, else refuse.
+/// Per-expert (`.E`) slices are LoRA-only (sparse `.E` is out of scope).
+pub fn diff_slice(
+    patch_name: &str,
+    group: &str,
+    base: &[f32],
+    tuned: &[f32],
+    out: usize,
+    inn: usize,
+    base_dtype: &str,
+    tuned_dtype: &str,
+    opts: &DiffOptions,
+    remaining_bytes: u64,
+) -> Result<(Option<weightsmithy_core::TensorPatch>, DiffTensorReport)> {
+    use weightsmithy_core::TensorPatch;
+    anyhow::ensure!(base.len() == tuned.len(), "diff_slice: base/tuned length mismatch");
+    anyhow::ensure!(base.len() == out * inn, "diff_slice: slice len {} != {out}x{inn}", base.len());
+    let delta: Vec<f32> = tuned.iter().zip(base.iter()).map(|(t, b)| t - b).collect();
+    let base_norm: f64 = base.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+    let delta_norm: f64 = delta.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+    let delta_rel_base = if delta_norm == 0.0 {
+        0.0
+    } else if base_norm == 0.0 {
+        f32::INFINITY
+    } else {
+        (delta_norm / base_norm) as f32
+    };
+    let noise_rel = (quant_noise_rel(base_dtype).powi(2) + quant_noise_rel(tuned_dtype).powi(2)).sqrt();
+    let mk = |kind: &str, rank: Option<usize>, rel_err: f32, bytes_est: u64, within_tol: bool, passed: bool, note: &str| {
+        DiffTensorReport {
+            tensor: patch_name.to_string(),
+            group: group.to_string(),
+            kind: kind.to_string(),
+            rank,
+            rel_err,
+            delta_rel_base,
+            noise_rel,
+            bytes_est,
+            within_tol,
+            passed,
+            note: note.to_string(),
+        }
+    };
+    if delta_norm == 0.0 {
+        return Ok((None, mk("unchanged", None, 0.0, 0, true, true, "identical")));
+    }
+    if noise_rel > 0.0 && delta_rel_base <= noise_rel * opts.noise_mult {
+        return Ok((None, mk("unchanged", None, 1.0, 0, true, true, "below quant noise floor")));
+    }
+    // Router edits are refused (policy): routing is a different intervention
+    // class from editing experts.
+    if is_router_tensor(patch_name) {
+        return Ok((None, mk("refused", None, 1.0, 0, false, false, "router tensor refused by policy")));
+    }
+    let per_expert = weightsmithy_core::split_expert_suffix(patch_name).1.is_some();
+    let fits = weightsmithy_core::fit_lora_candidates(&delta, out, inn, &opts.ranks)?;
+    let meeting = fits.iter().find(|f| f.rel_err <= opts.max_rel_err).cloned();
+    // Sparse candidate: skip the sort when a meeting LoRA is clearly cheaper
+    // than any plausible sparse encoding (nnz lower bound).
+    let nnz = delta.iter().filter(|&&x| x != 0.0).count();
+    let sparse = if !per_expert {
+        let need = match &meeting {
+            Some(m) => est_sparse_bytes(nnz) < est_lora_bytes(m.rank, inn, out),
+            None => true,
+        };
+        if need {
+            Some(weightsmithy_core::fit_sparse_topk(&delta, opts.max_rel_err))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // Candidate pool: (patch, est_bytes, rel_err_exact_or_est, within_tol).
+    struct Cand {
+        patch: TensorPatch,
+        est: u64,
+        rel: f32,
+        within: bool,
+        kind: &'static str,
+        rank: Option<usize>,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    let make_lora_cand = |f: &weightsmithy_core::LoraFit, within: bool| -> Cand {
+        let est = est_lora_bytes(f.rank, inn, out);
+        // Exact residual for honest reporting.
+        let l = weightsmithy_core::LoraData { rank: f.rank, alpha: f.rank as f32, a: f.a.clone(), b: f.b.clone() };
+        let rec = weightsmithy_core::lora_deltas(out * inn, &l).unwrap_or_default();
+        let resid: f64 = rec.iter().zip(delta.iter()).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        let exact = if delta_norm > 0.0 { (resid.sqrt() / delta_norm) as f32 } else { 0.0 };
+        Cand {
+            patch: TensorPatch::lora(patch_name, f.rank, f.rank as f32, f.a.clone(), f.b.clone()),
+            est,
+            rel: exact,
+            within: within && exact <= opts.max_rel_err,
+            kind: "lora",
+            rank: Some(f.rank),
+        }
+    };
+    if let Some(m) = &meeting {
+        cands.push(make_lora_cand(m, true));
+    }
+    if let Some(s) = &sparse {
+        cands.push(Cand {
+            patch: TensorPatch::sparse(patch_name, s.indices.clone(), s.deltas.clone(), Vec::new()),
+            est: est_sparse_bytes(s.indices.len()),
+            rel: s.rel_err,
+            within: s.rel_err <= opts.max_rel_err,
+            kind: "sparse",
+            rank: None,
+        });
+    }
+    if meeting.is_none() {
+        if let Some(best) = fits.iter().max_by_key(|f| f.rank) {
+            cands.push(make_lora_cand(best, false));
+        }
+    }
+    cands.retain(|c| c.est <= remaining_bytes);
+    if cands.is_empty() {
+        return Ok((None, mk("refused", None, 1.0, 0, false, false, "no representation fits the byte budget (dense fallback refused)")));
+    }
+    // Prefer within-tolerance smallest — unless it costs >4x the cheapest
+    // approximate fit, in which case the premium would starve the global
+    // byte budget (a 14 MB sparse fill vs a 200 KB rank-8 LoRA); take the
+    // approximate fit and mark it honestly. The report's per-tensor rel_err
+    // is the receipt either way.
+    let cheapest_overall = cands.iter().min_by_key(|c| c.est).unwrap();
+    let within: Vec<&Cand> = cands.iter().filter(|c| c.within).collect();
+    let chosen = match within.iter().min_by_key(|c| c.est) {
+        Some(w) if w.est <= 4 * cheapest_overall.est || std::ptr::eq(*w, cheapest_overall) => *w,
+        Some(_) => cheapest_overall,
+        None => cheapest_overall,
+    };
+    let (patch, rep) = (
+        chosen.patch.clone(),
+        mk(
+            chosen.kind,
+            chosen.rank,
+            chosen.rel,
+            chosen.est,
+            chosen.within,
+            chosen.within,
+            if chosen.within { "within tolerance" } else { "approximate (exceeds tolerance)" },
+        ),
+    );
+    Ok((Some(patch), rep))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Classified {
+    Dense(String),
+    StackWhole(String),
+    StackSlice(String, usize),
+}
+
+fn classify_tensor(meta: &weightsmithy_core::TensorMeta) -> Classified {
+    let name = &meta.name;
+    if meta.shape.len() == 3 && name.ends_with("_exps.weight") {
+        return Classified::StackWhole(name.clone());
+    }
+    let g = gguf_adapter_name(name);
+    let (stack, expert) = weightsmithy_core::split_expert_suffix(&g);
+    if let Some(e) = expert {
+        if stack.ends_with("_exps.weight") {
+            return Classified::StackSlice(stack, e);
+        }
+    }
+    let canonical = if name.starts_with("blk.") || name == "token_embd.weight" || name == "output_norm.weight" || name == "output.weight" {
+        gguf_to_hf_adapter_name(name).unwrap_or_else(|| name.clone())
+    } else {
+        name.clone()
+    };
+    Classified::Dense(canonical)
+}
+
+fn hidden_dim(metas: &[weightsmithy_core::TensorMeta]) -> Option<usize> {
+    for m in metas {
+        if (m.name == "token_embd.weight" || m.name == "model.embed_tokens.weight") && m.shape.len() == 2 {
+            return Some(m.shape[1]);
+        }
+    }
+    None
+}
+
+fn router_experts(stack: &str, metas: &[weightsmithy_core::TensorMeta], hidden: Option<usize>) -> Option<usize> {
+    // Layer token is the second dot-segment in both namings (blk.{i}.* /
+    // model.layers.{i}.*).
+    let layer = stack.split('.').nth(1)?;
+    for m in metas {
+        let is_router = m.name.ends_with("ffn_gate_inp.weight") || m.name.ends_with("mlp.gate.weight");
+        if !is_router || m.shape.len() != 2 {
+            continue;
+        }
+        let mlayer = m.name.split('.').nth(1).or_else(|| m.name.split('.').nth(2));
+        // GGUF: blk.{i}... (nth(1)=i). HF: model.layers.{i}... (nth(2)=i).
+        let same = m.name.starts_with("blk.") && mlayer == Some(layer)
+            || m.name.starts_with("model.layers.") && m.name.split('.').nth(2) == Some(layer);
+        if same {
+            if let Some(h) = hidden {
+                for &d in &m.shape {
+                    if d != h {
+                        return Some(d);
+                    }
+                }
+            }
+            return Some(*m.shape.iter().min().unwrap_or(&0));
+        }
+    }
+    None
+}
+
+/// Plan slice-aligned diff units from base/tuned tensor metadata.
+/// Returns (slices, unmatched descriptions). Patch names use base naming:
+/// GGUF stacked slices become `.E{n}`, HF slices keep HF names, dense
+/// tensors keep the base name.
+pub fn plan_diff_slices(
+    base_metas: &[weightsmithy_core::TensorMeta],
+    tuned_metas: &[weightsmithy_core::TensorMeta],
+) -> Result<(Vec<DiffSlice>, Vec<String>)> {
+    use std::collections::{BTreeMap, HashMap};
+    #[derive(Default)]
+    struct StackGroup {
+        base_whole: Option<weightsmithy_core::TensorMeta>,
+        tuned_whole: Option<weightsmithy_core::TensorMeta>,
+        base_slices: BTreeMap<usize, weightsmithy_core::TensorMeta>,
+        tuned_slices: BTreeMap<usize, weightsmithy_core::TensorMeta>,
+    }
+    let mut dense: HashMap<String, (Option<weightsmithy_core::TensorMeta>, Option<weightsmithy_core::TensorMeta>)> = HashMap::new();
+    let mut stacks: BTreeMap<String, StackGroup> = BTreeMap::new();
+    for side in 0..2 {
+        let (metas, is_base) = if side == 0 { (base_metas, true) } else { (tuned_metas, false) };
+        for m in metas {
+            match classify_tensor(m) {
+                Classified::Dense(key) => {
+                    let e = dense.entry(key).or_insert((None, None));
+                    if is_base { e.0 = Some(m.clone()); } else { e.1 = Some(m.clone()); }
+                }
+                Classified::StackWhole(stack) => {
+                    let g = stacks.entry(stack).or_default();
+                    if is_base { g.base_whole = Some(m.clone()); } else { g.tuned_whole = Some(m.clone()); }
+                }
+                Classified::StackSlice(stack, e) => {
+                    let g = stacks.entry(stack).or_default();
+                    if is_base { g.base_slices.insert(e, m.clone()); } else { g.tuned_slices.insert(e, m.clone()); }
+                }
+            }
+        }
+    }
+    let mut slices = Vec::new();
+    let mut unmatched = Vec::new();
+    // Dense.
+    let mut dense_keys: Vec<String> = dense.keys().cloned().collect();
+    dense_keys.sort();
+    for key in dense_keys {
+        let (b, t) = dense.get(&key).unwrap().clone();
+        match (b, t) {
+            (Some(bm), Some(tm)) => {
+                if bm.numel != tm.numel {
+                    unmatched.push(format!("{key}: numel mismatch base {} vs tuned {}", bm.numel, tm.numel));
+                    continue;
+                }
+                let (out, inn) = if bm.shape.len() >= 2 {
+                    (bm.shape[0], bm.numel / bm.shape[0].max(1))
+                } else {
+                    (bm.numel, 1)
+                };
+                slices.push(DiffSlice {
+                    patch_name: bm.name.clone(),
+                    group: bm.name.clone(),
+                    base_tensor: bm.name.clone(),
+                    tuned_tensor: tm.name.clone(),
+                    base_expert: None,
+                    tuned_expert: None,
+                    base_dims: bm.shape.clone(),
+                    tuned_dims: tm.shape.clone(),
+                    out,
+                    inn,
+                    experts: 1,
+                    base_dtype: bm.dtype.clone(),
+                    tuned_dtype: tm.dtype.clone(),
+                });
+            }
+            (Some(bm), None) => unmatched.push(format!("{}: only in base", bm.name)),
+            (None, Some(tm)) => unmatched.push(format!("{}: only in tuned", tm.name)),
+            (None, None) => {}
+        }
+    }
+    // Stacked.
+    let hidden = hidden_dim(base_metas).or_else(|| hidden_dim(tuned_metas));
+    for (stack, g) in &stacks {
+        // inn/out from any HF slice shape.
+        let slice_shape = g.base_slices.values().next().or_else(|| g.tuned_slices.values().next())
+            .map(|m| m.shape.clone()).filter(|s| s.len() == 2);
+        let experts: Option<usize> = {
+            let mut mx: Option<usize> = None;
+            for e in g.base_slices.keys().chain(g.tuned_slices.keys()) {
+                mx = Some(mx.map_or(*e + 1, |m: usize| m.max(*e + 1)));
+            }
+            mx.or_else(|| router_experts(stack, base_metas, hidden))
+                .or_else(|| router_experts(stack, tuned_metas, hidden))
+                .or_else(|| {
+                    // Smallest-dim heuristic (expert counts are the small dim
+                    // in every observed family).
+                    let whole = g.base_whole.as_ref().or(g.tuned_whole.as_ref());
+                    whole.and_then(|m| m.shape.iter().min().copied())
+                })
+        };
+        let (inn, out) = match (&slice_shape, experts) {
+            (Some(s), _) => (s[1], s[0]),
+            (None, Some(e)) => {
+                let whole = g.base_whole.as_ref().or(g.tuned_whole.as_ref());
+                match whole {
+                    Some(w) if w.shape.len() == 3 => {
+                        let mut rest: Vec<usize> = w.shape.clone();
+                        if let Some(pos) = rest.iter().position(|&d| d == e) {
+                            rest.remove(pos);
+                        }
+                        if rest.len() != 2 {
+                            unmatched.push(format!("{stack}: cannot resolve stacked dims {rest:?}"));
+                            continue;
+                        }
+                        match hidden {
+                            Some(h) if stack.contains("down_exps") && rest.contains(&h) => {
+                                (rest.iter().find(|&&d| d != h).copied().unwrap_or(rest[0]), h)
+                            }
+                            Some(h) if !stack.contains("down_exps") && rest.contains(&h) => {
+                                (h, rest.iter().find(|&&d| d != h).copied().unwrap_or(rest[0]))
+                            }
+                            _ => {
+                                unmatched.push(format!("{stack}: cannot resolve in/out from dims {:?} (hidden={hidden:?})", w.shape));
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        unmatched.push(format!("{stack}: cannot resolve stacked dims"));
+                        continue;
+                    }
+                }
+            }
+            (None, None) => {
+                unmatched.push(format!("{stack}: cannot resolve expert count"));
+                continue;
+            }
+        };
+        let experts = experts.unwrap();
+        let _ = (inn, out);
+        for e in 0..experts {
+            let (base_tensor, base_expert, base_dims) = match (&g.base_whole, g.base_slices.get(&e)) {
+                (Some(w), _) => (w.name.clone(), Some(e), w.shape.clone()),
+                (None, Some(s)) => (s.name.clone(), None, s.shape.clone()),
+                (None, None) => {
+                    unmatched.push(format!("{stack}.E{e}: no base slice"));
+                    continue;
+                }
+            };
+            let (tuned_tensor, tuned_expert, tuned_dims) = match (&g.tuned_whole, g.tuned_slices.get(&e)) {
+                (Some(w), _) => (w.name.clone(), Some(e), w.shape.clone()),
+                (None, Some(s)) => (s.name.clone(), None, s.shape.clone()),
+                (None, None) => {
+                    unmatched.push(format!("{stack}.E{e}: no tuned slice"));
+                    continue;
+                }
+            };
+            let patch_name = if g.base_whole.is_some() {
+                format!("{stack}.E{e}")
+            } else {
+                base_tensor.clone()
+            };
+            slices.push(DiffSlice {
+                patch_name,
+                group: stack.clone(),
+                base_tensor,
+                tuned_tensor,
+                base_expert,
+                tuned_expert,
+                base_dims,
+                tuned_dims,
+                out,
+                inn,
+                experts,
+                base_dtype: g.base_whole.as_ref().map(|m| m.dtype.clone())
+                    .or_else(|| g.base_slices.get(&e).map(|m| m.dtype.clone())).unwrap_or_default(),
+                tuned_dtype: g.tuned_whole.as_ref().map(|m| m.dtype.clone())
+                    .or_else(|| g.tuned_slices.get(&e).map(|m| m.dtype.clone())).unwrap_or_default(),
+            });
+        }
+    }
+    slices.sort_by(|a, b| a.patch_name.cmp(&b.patch_name));
+    Ok((slices, unmatched))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VerifyTensor {
     pub tensor: String,
@@ -707,6 +1216,86 @@ mod tests {
             vec![0.1, 0.1, 0.1],
         )];
         assert!(verify(&bad, "sha256:abc", &w, &VerifyBudgets::default()).is_err());
+    }
+
+    #[test]
+    fn diff_slice_recovers_exact_lora_and_sparse() {
+        // Rank-1 delta on 4x3: LoRA must win (exact, small).
+        let base = vec![0.5f32; 12];
+        let a0 = vec![1.0f32, 2.0, -1.0];
+        let b0 = vec![1.0f32, 0.0, 2.0, -1.0];
+        let tuned: Vec<f32> = base.iter().enumerate().map(|(idx, &b)| {
+            let (i, j) = (idx / 3, idx % 3);
+            b + b0[i] * a0[j]
+        }).collect();
+        let opts = DiffOptions { max_rel_err: 0.01, ranks: vec![1, 2, 4, 8], max_bytes: 1_000_000, noise_mult: 1.0 };
+        let (patch, rep) = diff_slice("w", "w", &base, &tuned, 4, 3, "F32", "F32", &opts, 1_000_000).unwrap();
+        assert_eq!(rep.kind, "lora");
+        assert_eq!(rep.rank, Some(1));
+        assert!(rep.rel_err < 1e-4, "rel {}", rep.rel_err);
+        assert!(patch.is_some());
+        // Sparse delta: 2 nonzeros -> sparse wins over LoRA rank 8.
+        let mut tuned2 = base.clone();
+        tuned2[3] += 2.0;
+        tuned2[10] += -1.0;
+        let (patch2, rep2) = diff_slice("w", "w", &base, &tuned2, 4, 3, "F32", "F32", &opts, 1_000_000).unwrap();
+        assert_eq!(rep2.kind, "sparse");
+        assert_eq!(patch2.unwrap().indices.len(), 2);
+        // Identical slices: unchanged.
+        let (p3, r3) = diff_slice("w", "w", &base, &base, 4, 3, "F32", "F32", &opts, 100).unwrap();
+        assert!(p3.is_none() && r3.kind == "unchanged");
+        // Tiny budget refuses dense fallback.
+        let (p4, r4) = diff_slice("w", "w", &base, &tuned, 4, 3, "F32", "F32", &opts, 10).unwrap();
+        assert!(p4.is_none() && r4.kind == "refused");
+        // Budget-preservation: a within-tolerance sparse fill costing >4x the
+        // cheapest approximate LoRA must not starve the global budget.
+        {
+            let mut state = 0x12345678u32;
+            let mut next = move || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state as f32 / u32::MAX as f32) - 0.5
+            };
+            let big_base = vec![0.0f32; 128 * 128];
+            let big_tuned: Vec<f32> = (0..128 * 128).map(|_| next()).collect();
+            let o2 = DiffOptions { max_rel_err: 0.05, ranks: vec![8], max_bytes: 10_000_000, noise_mult: 1.0 };
+            let (p6, r6) = diff_slice("big", "big", &big_base, &big_tuned, 128, 128, "F32", "F32", &o2, 10_000_000).unwrap();
+            assert_eq!(r6.kind, "lora", "expected approximate lora over huge sparse fill: {r6:?}");
+            assert!(!r6.within_tol && p6.is_some());
+        }
+        // Router tensors are refused regardless of delta.
+        let (p5, r5) = diff_slice("blk.0.ffn_gate_inp.weight", "blk.0.ffn_gate_inp.weight", &base, &tuned, 4, 3, "F32", "F32", &opts, 1_000_000).unwrap();
+        assert!(p5.is_none() && r5.kind == "refused");
+    }
+
+    #[test]
+    fn plan_diff_slices_aligns_mixed_formats() {
+        use weightsmithy_core::TensorMeta;
+        let meta = |name: &str, shape: Vec<usize>| TensorMeta {
+            name: name.to_string(), shape, dtype: "F32".to_string(), numel: 1,
+        };
+        // Base GGUF (stacked + dense), tuned HF (per-expert slices + dense).
+        let base = vec![
+            meta("blk.0.ffn_down_exps.weight", vec![2, 4, 3]),
+            meta("blk.0.attn_q.weight", vec![4, 3]),
+            meta("token_embd.weight", vec![12, 3]),
+        ];
+        let tuned = vec![
+            meta("model.layers.0.mlp.experts.0.down_proj.weight", vec![4, 3]),
+            meta("model.layers.0.mlp.experts.1.down_proj.weight", vec![4, 3]),
+            meta("model.layers.0.self_attn.q_proj.weight", vec![4, 3]),
+            meta("model.embed_tokens.weight", vec![12, 3]),
+        ];
+        let (slices, unmatched) = plan_diff_slices(&base, &tuned).unwrap();
+        assert!(unmatched.is_empty(), "{unmatched:?}");
+        let names: Vec<_> = slices.iter().map(|s| s.patch_name.clone()).collect();
+        assert!(names.contains(&"blk.0.ffn_down_exps.weight.E0".to_string()));
+        assert!(names.contains(&"blk.0.ffn_down_exps.weight.E1".to_string()));
+        assert!(names.contains(&"blk.0.attn_q.weight".to_string()));
+        assert!(names.contains(&"token_embd.weight".to_string()));
+        let e0 = slices.iter().find(|s| s.patch_name.ends_with(".E0")).unwrap();
+        assert_eq!((e0.out, e0.inn, e0.experts), (4, 3, 2));
+        assert_eq!(e0.base_expert, Some(0));
+        assert_eq!(e0.tuned_expert, None);
     }
 
     #[test]

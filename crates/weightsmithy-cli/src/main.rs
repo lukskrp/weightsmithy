@@ -116,6 +116,35 @@ enum Cmd {
         name: String,
         out: PathBuf,
     },
+    /// Diff a finetune against its original: emit a v2 mode (per-tensor best
+    /// representation: LoRA-SVD / sparse / refused) plus a reconstruction
+    /// report. The mode binds to --base. Supports safetensors and GGUF on
+    /// either side (mixed formats align by name normalization).
+    DiffRecipe {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        tuned: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// Target residual fraction ||Δ−fit|| / ||Δ|| per tensor.
+        #[arg(long, default_value_t = 0.05)]
+        max_rel_err: f32,
+        /// Largest LoRA rank tried (candidates 1,2,4,8 up to this).
+        #[arg(long, default_value_t = 8)]
+        max_rank: usize,
+        /// Total estimated mode bytes budget (JSON estimate).
+        #[arg(long, default_value_t = 100_000_000)]
+        max_bytes: u64,
+        /// Only diff tensors whose patch/group name contains one of these
+        /// substrings (comma-separated). Default: all.
+        #[arg(long, value_delimiter = ',')]
+        tensors: Vec<String>,
+        /// Also write a reproduce script pinning base/mode/commands.
+        #[arg(long)]
+        emit_script: Option<PathBuf>,
+        out: PathBuf,
+    },
     /// Export LoRA mode(s) as a standard llama.cpp GGUF adapter
     /// (`general.type=adapter`), loadable by any llama.cpp consumer.
     /// Inverse of `import-lora` on a GGUF adapter. Needs `--features llama`.
@@ -300,6 +329,169 @@ fn open_any(path: &PathBuf) -> Result<Box<dyn BaseWeights>> {
     }
 }
 
+/// Fetch one aligned diff slice: whole tensor when `expert` is `None`,
+/// else one expert slice of the (cached) stacked whole tensor.
+fn fetch_diff_slice(
+    w: &dyn BaseWeights,
+    tensor: &str,
+    expert: Option<usize>,
+    dims: &[usize],
+    inn: usize,
+    out: usize,
+    experts: usize,
+    cache: &mut Option<(String, Vec<usize>, Vec<f32>)>,
+) -> Result<Vec<f32>> {
+    match expert {
+        None => Ok(w.get_f32(tensor)?.1),
+        Some(e) => {
+            let hit = cache.as_ref().is_some_and(|(n, _, _)| n == tensor);
+            if !hit {
+                let (shape, data) = w.get_f32(tensor)?;
+                *cache = Some((tensor.to_string(), shape, data));
+            }
+            let (_, _, whole) = cache.as_ref().unwrap();
+            weightsmithy_core::extract_expert_slice(whole, dims, inn, out, experts, e)
+        }
+    }
+}
+
+fn cmd_diff_recipe(
+    base: PathBuf,
+    tuned: PathBuf,
+    name: String,
+    max_rel_err: f32,
+    max_rank: usize,
+    max_bytes: u64,
+    tensors: Vec<String>,
+    emit_script: Option<PathBuf>,
+    out: PathBuf,
+) -> Result<()> {
+    // Architecture guard when both sides are GGUF (same check as
+    // adapter import: fail fast with a wrong-base-model message).
+    let bext = base.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let text_ext = tuned.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if bext == "gguf" && text_ext == "gguf" {
+        let ba = weightsmithy_loader_gguf::read_general_arch(&base)?;
+        let ta = weightsmithy_loader_gguf::read_general_arch(&tuned)?;
+        if let (Some(x), Some(y)) = (&ba, &ta) {
+            if x != y {
+                anyhow::bail!("arch mismatch: base '{x}' vs tuned '{y}' (wrong pair?)");
+            }
+        }
+    }
+    let bw = open_any(&base)?;
+    let tw = open_any(&tuned)?;
+    let (mut slices, mut unmatched) = weightsmithy_modes::plan_diff_slices(
+        &bw.list_tensors(),
+        &tw.list_tensors(),
+    )?;
+    if !tensors.is_empty() {
+        let keep = |s: &str| tensors.iter().any(|f| s.contains(f.as_str()));
+        slices.retain(|s| keep(&s.patch_name) || keep(&s.group));
+        unmatched.retain(|u| keep(u));
+    }
+    // Group by fetch tensors so stacked wholes are read once.
+    slices.sort_by(|a, b| {
+        (a.base_tensor.as_str(), a.tuned_tensor.as_str(), a.patch_name.as_str())
+            .cmp(&(b.base_tensor.as_str(), b.tuned_tensor.as_str(), b.patch_name.as_str()))
+    });
+    let mut ranks: Vec<usize> = [1usize, 2, 4, 8].into_iter().filter(|&r| r <= max_rank).collect();
+    if max_rank > 0 && !ranks.contains(&max_rank) {
+        ranks.push(max_rank);
+    }
+    let opts = weightsmithy_modes::DiffOptions {
+        max_rel_err,
+        ranks,
+        max_bytes,
+        noise_mult: 1.0,
+    };
+    let mut patches = Vec::new();
+    let mut reports = Vec::new();
+    let mut refused = 0usize;
+    let mut total_est: u64 = 0;
+    let mut base_cache: Option<(String, Vec<usize>, Vec<f32>)> = None;
+    let mut tuned_cache: Option<(String, Vec<usize>, Vec<f32>)> = None;
+    for s in &slices {
+        let bdata = fetch_diff_slice(bw.as_ref(), &s.base_tensor, s.base_expert, &s.base_dims, s.inn, s.out, s.experts, &mut base_cache)
+            .with_context(|| format!("diff-recipe: fetching base '{}'", s.base_tensor))?;
+        let tdata = fetch_diff_slice(tw.as_ref(), &s.tuned_tensor, s.tuned_expert, &s.tuned_dims, s.inn, s.out, s.experts, &mut tuned_cache)
+            .with_context(|| format!("diff-recipe: fetching tuned '{}'", s.tuned_tensor))?;
+        let remaining = max_bytes.saturating_sub(total_est);
+        let (patch, rep) = weightsmithy_modes::diff_slice(
+            &s.patch_name,
+            &s.group,
+            &bdata,
+            &tdata,
+            s.out,
+            s.inn,
+            &s.base_dtype,
+            &s.tuned_dtype,
+            &opts,
+            remaining,
+        )?;
+        if let Some(p) = &patch {
+            let vnumel = if s.experts > 1 { s.out * s.inn * s.experts } else { s.out * s.inn };
+            p.validate(vnumel)?;
+            total_est += rep.bytes_est;
+            patches.push(p.clone());
+        }
+        if rep.kind == "refused" {
+            refused += 1;
+        }
+        reports.push(rep);
+    }
+    reports.sort_by(|a, b| a.tensor.cmp(&b.tensor));
+    patches.sort_by(|a, b| a.tensor.cmp(&b.tensor));
+    let mut mode = weightsmithy_core::ModeFile::new(&name, &bw.base_id());
+    mode.patches = patches;
+    weightsmithy_modes::save(&mode, &out)?;
+    let passed = refused == 0
+        && unmatched.is_empty()
+        && reports.iter().all(|r| r.passed);
+    let report = weightsmithy_modes::DiffRecipeReport {
+        mode: name.clone(),
+        base_id: bw.base_id(),
+        tuned_id: tw.base_id(),
+        tensors: reports,
+        unmatched: unmatched.clone(),
+        passed,
+        refused,
+        total_bytes_est: total_est,
+    };
+    if let Some(script) = &emit_script {
+        let gen_line = if bext == "gguf" {
+            format!("weightsmithy generate-real --backend llama --model \"$BASE\" --modes \"$MODE\" --prompt \"Write a haiku about the sea:\" --max-tokens 40")
+        } else {
+            "weightsmithy generate-real --model \"$BASE\" --config <config.json> --tokenizer <tokenizer.json> --modes \"$MODE\" --prompt \"Write a haiku about the sea:\" --max-tokens 40".to_string()
+        };
+        let text = format!(
+            "#!/bin/sh\n# Generated by `weightsmithy diff-recipe` — reproduce the finetune from the original.\n# Mode: {name}\n# Base:  {} ({})\n# Tuned: {} ({})\n# Recipe report: passed={passed} refused={refused} unmatched={} est_bytes={total_est}\nset -e\nBASE={}\nTUNED={}\nMODE={}\nweightsmithy verify \"$BASE\" \"$MODE\"\n{gen_line}\n",
+            base.display(), report.base_id,
+            tuned.display(), report.tuned_id,
+            unmatched.len(),
+            base.display(), tuned.display(), out.display(),
+        );
+        std::fs::write(script, text).with_context(|| format!("writing {}", script.display()))?;
+    }
+    eprintln!(
+        "diff-recipe: {} slices, {} patches, {} refused, {} unmatched, est {} bytes (passed={passed})",
+        report.tensors.len(),
+        mode.patches.len(),
+        refused,
+        unmatched.len(),
+        total_est
+    );
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if refused > 0 || !unmatched.is_empty() {
+        anyhow::bail!(
+            "diff-recipe incomplete: {refused} refused, {} unmatched (mode written to {} for inspection; report above)",
+            unmatched.len(),
+            out.display()
+        );
+    }
+    Ok(())
+}
+
 fn load_base_map(w: &dyn BaseWeights) -> Result<HashMap<String, (Vec<usize>, Vec<f32>)>> {
     let mut mem = HashMap::new();
     for t in w.list_tensors() {
@@ -359,6 +551,20 @@ fn suffixed(path: &PathBuf, suffix: &str) -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    // The clap derive builder chain for the full Cmd enum overflows the
+    // default main-thread stack in debug builds (reproduced at `--help`
+    // after adding DiffRecipe). Run the real main on a large-stack thread.
+    let child = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(real_main)
+        .map_err(|e| anyhow::anyhow!("spawning worker thread: {e}"))?;
+    match child.join() {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn real_main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Stats { model, json } => {
@@ -754,6 +960,9 @@ fn main() -> Result<()> {
                 bw.base_id()
             );
             Ok(())
+        }
+        Cmd::DiffRecipe { base, tuned, name, max_rel_err, max_rank, max_bytes, tensors, emit_script, out } => {
+            cmd_diff_recipe(base, tuned, name, max_rel_err, max_rank, max_bytes, tensors, emit_script, out)
         }
         Cmd::ExportLora { base, modes, out } => {
             #[cfg(feature = "llama")]

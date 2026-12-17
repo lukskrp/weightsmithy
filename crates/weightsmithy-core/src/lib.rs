@@ -487,6 +487,22 @@ pub struct FidelityReport {
     /// Seed used for the (deterministic, greedy) comparison.
     pub seed: u64,
     pub passed: bool,
+    /// Engine that produced the evidence ("candle-trace" | "llama-cpp-2").
+    /// Empty for pre-provenance reports.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend: String,
+    /// Backend library version when known (llama.cpp version string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_version: Option<String>,
+    /// `general.architecture` of the GGUF base (llama path only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf_architecture: Option<String>,
+    /// Exact eval prompts used (provenance; empty on legacy reports).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_texts: Vec<String>,
+    /// sha256 of the calibration text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_sha256: Option<String>,
 }
 
 impl ModeFile {
@@ -1440,10 +1456,22 @@ mod tests {
             ppl_delta_frac: 0.02,
             seed: 42,
             passed: true,
+            backend: "llama-cpp-2".to_string(),
+            backend_version: Some("0.1.161".to_string()),
+            gguf_architecture: Some("olmoe".to_string()),
+            prompt_texts: vec!["p1".to_string()],
+            calibration_sha256: Some("ab".to_string()),
         });
         let text = serde_json::to_string(&m).unwrap();
         let back: ModeFile = serde_json::from_str(&text).unwrap();
         assert_eq!(m, back);
+        // Legacy reports (no provenance fields) still parse with defaults.
+        let legacy: ModeFile = serde_json::from_str(
+            r#"{"name":"l","base_sha256":"x","format_version":2,"patches":[],"fidelity":{"prompts":1,"agreement":1.0,"base_ppl":2.0,"patched_ppl":2.0,"ppl_delta_frac":0.0,"seed":42,"passed":true}}"#,
+        )
+        .unwrap();
+        let lf = legacy.fidelity.unwrap();
+        assert!(lf.backend.is_empty() && lf.backend_version.is_none() && lf.prompt_texts.is_empty());
         // And files without the field (all existing v1/v2 files) still parse.
         let bare: ModeFile = serde_json::from_str(
             r#"{"name":"b","base_sha256":"x","format_version":1,"patches":[]}"#,

@@ -861,6 +861,19 @@ impl LlamaEngine {
     /// LoRA adapters are (re-)applied to each fresh context (scale 1.0 —
     /// per-patch alpha was folded into B at write time).
     pub fn generate(&mut self, prompt: &str, max_tokens: usize, temperature: f32) -> Result<LlamaGenOutput> {
+        let tokens = self.model.vocab().tokenize(prompt.as_bytes(), true, false);
+        if tokens.is_empty() {
+            anyhow::bail!("tokenizer produced no tokens for prompt");
+        }
+        self.generate_from_tokens(&tokens, max_tokens, temperature)
+    }
+
+    fn generate_from_tokens(
+        &mut self,
+        prompt_tokens: &[llama_cpp_2::token::LlamaToken],
+        max_tokens: usize,
+        temperature: f32,
+    ) -> Result<LlamaGenOutput> {
         use llama_cpp_2::context::params::LlamaContextParams;
         use llama_cpp_2::llama_batch::LlamaBatch;
         use llama_cpp_2::sampling::LlamaSampler;
@@ -877,10 +890,7 @@ impl LlamaEngine {
                 .map_err(|e| anyhow::anyhow!("llama adapter set: {e:?}"))?;
         }
         let vocab = self.model.vocab();
-        let tokens = vocab.tokenize(prompt.as_bytes(), true, false);
-        if tokens.is_empty() {
-            anyhow::bail!("tokenizer produced no tokens for prompt");
-        }
+        let tokens = prompt_tokens.to_vec();
         let mut batch = LlamaBatch::new(tokens.len().max(8) + max_tokens, 1);
         for (i, &tok) in tokens.iter().enumerate() {
             let is_last = i + 1 == tokens.len();
@@ -922,6 +932,110 @@ impl LlamaEngine {
             modes_applied: self.modes_applied(),
             backend: "llama-cpp-2".to_string(),
         })
+    }
+
+    /// Tokenize with the GGUF vocab (add_bos, as in `generate`).
+    pub fn tokenize_text(&self, text: &str) -> Result<Vec<u32>> {
+        Ok(self.model.vocab().tokenize(text.as_bytes(), true, false)
+            .into_iter().map(|t| t.0 as u32).collect())
+    }
+
+    /// Greedy generation from token ids; returns the generated suffix only.
+    pub fn generate_suffix_ids(&mut self, prompt_ids: &[u32], max_tokens: usize) -> Result<Vec<u32>> {
+        let toks: Vec<llama_cpp_2::token::LlamaToken> = prompt_ids.iter()
+            .map(|&id| llama_cpp_2::token::LlamaToken(id.try_into().unwrap_or(i32::MAX)))
+            .collect();
+        let out = self.generate_from_tokens(&toks, max_tokens, 0.0)?;
+        Ok(out.tokens[prompt_ids.len().min(out.tokens.len())..].iter().map(|&t| t as u32).collect())
+    }
+
+    /// Teacher-forced total NLL over `ids[1..]` (chunked decode on one
+    /// persistent context; logits kept per chunk only, bounding memory).
+    /// Adapter (if any) is applied exactly as in generation.
+    pub fn nll_ids(&mut self, ids: &[u32]) -> Result<(f64, usize)> {
+        use llama_cpp_2::context::params::LlamaContextParams;
+        use llama_cpp_2::llama_batch::LlamaBatch;
+        anyhow::ensure!(ids.len() >= 2, "need at least 2 tokens for NLL");
+        anyhow::ensure!(
+            (ids.len() as u32) <= self.n_ctx.max(512),
+            "ids len {} exceeds n_ctx {}",
+            ids.len(),
+            self.n_ctx.max(512)
+        );
+        let n_ctx = std::num::NonZeroU32::new(self.n_ctx.max(512)).unwrap();
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(Some(n_ctx))
+            .with_n_batch(512);
+        let mut ctx = self
+            .model
+            .new_context(&self.backend, ctx_params)
+            .map_err(|e| anyhow::anyhow!("llama context: {e:?}"))?;
+        if let Some(ad) = self.adapter.as_mut() {
+            ctx.lora_adapter_set(ad, 1.0)
+                .map_err(|e| anyhow::anyhow!("llama adapter set: {e:?}"))?;
+        }
+        let mut total = 0.0f64;
+        let mut predicted = 0usize;
+        for chunk_start in (0..ids.len()).step_by(512) {
+            let chunk_end = (chunk_start + 512).min(ids.len());
+            let chunk = &ids[chunk_start..chunk_end];
+            let mut batch = LlamaBatch::new(chunk.len(), 1);
+            for (i, &id) in chunk.iter().enumerate() {
+                let tok = llama_cpp_2::token::LlamaToken(
+                    id.try_into().with_context(|| format!("token id {id} out of range"))?,
+                );
+                batch.add(tok, (chunk_start + i) as i32, &[0], true)
+                    .map_err(|e| anyhow::anyhow!("batch add: {e:?}"))?;
+            }
+            ctx.decode(&mut batch).map_err(|e| anyhow::anyhow!("decode: {e:?}"))?;
+            for i in 0..chunk.len() {
+                let pos = chunk_start + i;
+                if pos + 1 >= ids.len() {
+                    break;
+                }
+                let logits = ctx.get_logits_ith(i as i32);
+                let target = ids[pos + 1] as usize;
+                anyhow::ensure!(target < logits.len(), "token id {target} out of vocab {}", logits.len());
+                let max = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
+                let lp = (logits[target] - max) as f64 - sum.ln();
+                total -= lp;
+                predicted += 1;
+            }
+        }
+        Ok((total, predicted))
+    }
+
+    /// Provenance string: "llama-cpp-2 <llama_version()>".
+    pub fn backend_id_string(&self) -> String {
+        let v = unsafe {
+            let p = llama_cpp_sys_2::llama_version();
+            if p.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        if v.is_empty() {
+            "llama-cpp-2".to_string()
+        } else {
+            format!("llama-cpp-2 {v}")
+        }
+    }
+}
+
+impl weightsmithy_engine::TokenEngine for LlamaEngine {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>> {
+        self.tokenize_text(text)
+    }
+    fn generate_suffix(&mut self, prompt_ids: &[u32], max_tokens: usize) -> Result<Vec<u32>> {
+        self.generate_suffix_ids(prompt_ids, max_tokens)
+    }
+    fn nll(&mut self, ids: &[u32]) -> Result<(f64, usize)> {
+        self.nll_ids(ids)
+    }
+    fn backend_id(&self) -> String {
+        self.backend_id_string()
     }
 }
 

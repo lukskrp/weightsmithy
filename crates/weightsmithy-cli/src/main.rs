@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use weightsmithy_core::BaseWeights;
 
 #[derive(Parser)]
@@ -187,13 +187,19 @@ enum Cmd {
         seed: u64,
     },
     /// Measure a mode's behavior preservation: greedy agreement + perplexity drift (M4).
+    /// Backend: candle (needs --config/--tokenizer) or llama (GGUF, no config needed).
     Fidelity {
         #[arg(long)]
         model: PathBuf,
+        /// candle (default for safetensors) or llama (default for .gguf).
         #[arg(long)]
-        config: PathBuf,
+        backend: Option<String>,
+        /// Required for the candle backend.
         #[arg(long)]
-        tokenizer: PathBuf,
+        config: Option<PathBuf>,
+        /// Required for the candle backend.
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
         #[arg(long)]
         mode: PathBuf,
         /// Comma-separated eval prompts.
@@ -364,6 +370,108 @@ fn fetch_diff_slice(
             weightsmithy_core::extract_expert_slice(whole, dims, inn, out, experts, e)
         }
     }
+}
+
+/// Fidelity measurement (agreement, base_ppl, patched_ppl, backend_id, arch).
+/// Candle path: exact pre-Phase-4 behavior (TinyTransformer pair).
+fn fidelity_candle(
+    model: &Path,
+    config: &Path,
+    tokenizer: &Path,
+    mode: &weightsmithy_core::ModeFile,
+    prompts: &[String],
+    calibration: &str,
+    max_tokens: usize,
+    seed: u64,
+) -> Result<(f32, f32, f32, String, Option<String>)> {
+    let (weights, tc, tok) = load_real_parts(&model.to_path_buf(), &config.to_path_buf(), &tokenizer.to_path_buf())?;
+    weightsmithy_modes::verify_base(mode, &{
+        let w = open_any(&model.to_path_buf())?;
+        w.base_id()
+    })?;
+    let base_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&weights, tc)?;
+    let mut flat: HashMap<String, Vec<f32>> =
+        weights.iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect();
+    let _ = weightsmithy_core::apply_stack(&mut flat, &[mode.clone()])?;
+    let shapes: HashMap<String, Vec<usize>> =
+        weights.iter().map(|(k, (s, _))| (k.clone(), s.clone())).collect();
+    let patched_map: HashMap<String, (Vec<usize>, Vec<f32>)> = flat
+        .into_iter()
+        .map(|(k, v)| (k.clone(), (shapes.get(&k).cloned().unwrap_or_default(), v)))
+        .collect();
+    let patched_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&patched_map, tc)?;
+    let steering = weightsmithy_core::extract_steering(&[mode.clone()])?;
+    if !steering.is_empty() {
+        println!("applying {} steer intervention(s) at generation time", steering.len());
+    }
+    let enc = |s: &str| -> Result<Vec<u32>> {
+        Ok(tok.encode(s, true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec())
+    };
+    let mut agreements = Vec::new();
+    for p in prompts {
+        let ids = enc(p)?;
+        let a = base_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None, &[])?;
+        let b = patched_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None, &steering)?;
+        let ga = &a.tokens[ids.len().min(a.tokens.len())..];
+        let gb = &b.tokens[ids.len().min(b.tokens.len())..];
+        agreements.push(weightsmithy_modes::token_agreement(ga, gb));
+    }
+    let agreement = agreements.iter().sum::<f32>() / agreements.len().max(1) as f32;
+    let cal_ids = enc(calibration)?;
+    let (nll_b, _) = base_eng.nll(&cal_ids, &[])?;
+    let (nll_p, _) = patched_eng.nll(&cal_ids, &steering)?;
+    let base_ppl = ((nll_b / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
+    let patched_ppl = ((nll_p / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
+    Ok((agreement, base_ppl, patched_ppl, "candle-trace".to_string(), None))
+}
+
+/// Fidelity measurement via llama.cpp (GGUF bases, incl. MoE). One engine:
+/// measure base, switch_modes to the patched set, measure again.
+#[cfg(feature = "llama")]
+fn fidelity_llama(
+    model: &Path,
+    mode: &weightsmithy_core::ModeFile,
+    prompts: &[String],
+    calibration: &str,
+    max_tokens: usize,
+    seed: u64,
+) -> Result<(f32, f32, f32, String, Option<String>)> {
+    use weightsmithy_engine::{InferenceEngine, TokenEngine};
+    let arch = weightsmithy_llama::gguf_arch(model).ok();
+    let mut eng = weightsmithy_llama::LlamaEngine::load(model, &[], seed, 2048)?;
+    let backend_id = eng.backend_id();
+    let mut base_outs = Vec::new();
+    for p in prompts {
+        let ids = eng.tokenize(p)?;
+        base_outs.push(eng.generate_suffix(&ids, max_tokens)?);
+    }
+    let cal_ids = eng.tokenize(calibration)?;
+    let (nll_b, n_b) = eng.nll(&cal_ids)?;
+    let _ = eng.switch_modes(&[mode.clone()])?;
+    let mut agreements = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        let ids = eng.tokenize(p)?;
+        let patched = eng.generate_suffix(&ids, max_tokens)?;
+        agreements.push(weightsmithy_modes::token_agreement(&base_outs[i], &patched));
+    }
+    let (nll_p, _) = eng.nll(&cal_ids)?;
+    let agreement = agreements.iter().sum::<f32>() / agreements.len().max(1) as f32;
+    let denom = n_b.max(1) as f64;
+    let base_ppl = (nll_b / denom).exp() as f32;
+    let patched_ppl = (nll_p / denom).exp() as f32;
+    Ok((agreement, base_ppl, patched_ppl, backend_id, arch))
+}
+
+#[cfg(not(feature = "llama"))]
+fn fidelity_llama(
+    _model: &Path,
+    _mode: &weightsmithy_core::ModeFile,
+    _prompts: &[String],
+    _calibration: &str,
+    _max_tokens: usize,
+    _seed: u64,
+) -> Result<(f32, f32, f32, String, Option<String>)> {
+    anyhow::bail!("fidelity --backend llama requires building with --features llama (pulls the C++ toolchain)")
 }
 
 fn cmd_diff_recipe(
@@ -1070,53 +1178,30 @@ fn real_main() -> Result<()> {
                 anyhow::bail!("llama-switch requires building with --features llama (pulls the C++ toolchain)");
             }
         }
-        Cmd::Fidelity { model, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach } => {
+        Cmd::Fidelity { model, backend, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach } => {
             anyhow::ensure!(!prompts.is_empty(), "need at least one --prompts entry");
-            let (weights, tc, tok) = load_real_parts(&model, &config, &tokenizer)?;
             let m = weightsmithy_modes::load(&mode)?;
-            let w_any = open_any(&model)?;
-            weightsmithy_modes::verify_base(&m, &w_any.base_id())?;
-            let base_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&weights, tc)?;
-            let mut flat: HashMap<String, Vec<f32>> =
-                weights.iter().map(|(k, (_, v))| (k.clone(), v.clone())).collect();
-            let conflicts = weightsmithy_core::apply_stack(&mut flat, &[m.clone()])?;
-            let _ = conflicts;
-            let shapes: HashMap<String, Vec<usize>> =
-                weights.iter().map(|(k, (s, _))| (k.clone(), s.clone())).collect();
-            let patched_map: HashMap<String, (Vec<usize>, Vec<f32>)> = flat
-                .into_iter()
-                .map(|(k, v)| {
-                    let s = shapes.get(&k).cloned().unwrap_or_default();
-                    (k, (s, v))
-                })
-                .collect();
-            let patched_eng = weightsmithy_trace::TinyTransformer::from_llama_map(&patched_map, tc)?;
-            let steering = weightsmithy_core::extract_steering(&[m.clone()])?;
-            if !steering.is_empty() {
-                println!("applying {} steer intervention(s) at generation time", steering.len());
-            }
-            let enc = |s: &str| -> Result<Vec<u32>> {
-                Ok(tok.encode(s, true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec())
+            let ext = model.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let backend = match backend.as_deref() {
+                Some(b) => b.to_string(),
+                None if ext == "gguf" => "llama".to_string(),
+                None => "candle".to_string(),
             };
-            let mut agreements = Vec::new();
-            for p in &prompts {
-                let ids = enc(p)?;
-                let a = base_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None, &[])?;
-                let b = patched_eng.generate_ids(&ids, max_tokens, 0.0, 0, seed, None, &steering)?;
-                let ga = &a.tokens[ids.len().min(a.tokens.len())..];
-                let gb = &b.tokens[ids.len().min(b.tokens.len())..];
-                agreements.push(weightsmithy_modes::token_agreement(ga, gb));
-            }
-            let agreement = agreements.iter().sum::<f32>() / agreements.len().max(1) as f32;
-            let cal_ids = enc(&calibration)?;
-            let (nll_b, n_b) = base_eng.nll(&cal_ids, &[])?;
-            let (nll_p, _) = patched_eng.nll(&cal_ids, &steering)?;
-            let _ = n_b;
-            // NOTE: nll() returns total NLL over (len-1) predicted tokens.
-            let base_ppl = ((nll_b / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
-            let patched_ppl = ((nll_p / (cal_ids.len().saturating_sub(1).max(1)) as f64).exp()) as f32;
+            let (agreement, base_ppl, patched_ppl, backend_id, arch) = match backend.as_str() {
+                "candle" => {
+                    let config = config.context("--config is required for the candle backend")?;
+                    let tokenizer = tokenizer.context("--tokenizer is required for the candle backend")?;
+                    fidelity_candle(&model, &config, &tokenizer, &m, &prompts, &calibration, max_tokens, seed)?
+                }
+                "llama" => fidelity_llama(&model, &m, &prompts, &calibration, max_tokens, seed)?,
+                other => anyhow::bail!("unknown backend '{other}' (expected 'candle' or 'llama')"),
+            };
             let ppl_delta_frac = (patched_ppl - base_ppl) / base_ppl.max(1e-9);
             let passed = agreement >= min_agreement && ppl_delta_frac <= max_ppl_delta_frac;
+            let (backend_name, backend_version) = match backend_id.split_once(' ') {
+                Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                None => (backend_id.clone(), None),
+            };
             let report = weightsmithy_core::FidelityReport {
                 prompts: prompts.len(),
                 agreement,
@@ -1125,6 +1210,11 @@ fn real_main() -> Result<()> {
                 ppl_delta_frac,
                 seed,
                 passed,
+                backend: backend_name,
+                backend_version,
+                gguf_architecture: arch.clone(),
+                prompt_texts: prompts.clone(),
+                calibration_sha256: Some(weightsmithy_core::sha256_hex(calibration.as_bytes())),
             };
             if attach {
                 let mut m2 = weightsmithy_modes::load(&mode)?;

@@ -201,6 +201,13 @@ alpha=-100 flips generation. Rule of thumb: scale alpha to the residual stream, 
 # attach the report, then verify fails closed without it and passes with it
 ./target/debug/weightsmithy fidelity --model ... --config ... --tokenizer ... --mode data/real-terse-dir.json --prompts ... --max-tokens 16 --attach
 ./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model.safetensors data/real-terse-dir.json --require-fidelity
+# Phase 4: same gate via the llama backend (GGUF bases incl. MoE; no config/tokenizer needed).
+# Reports carry provenance (backend, version, arch, prompt texts, calibration hash).
+# Measured: SmolLM2 Q8 agreement 0.78 / ppl -1.3% (llama) vs 0.81 / -0.3% (candle), both PASSED;
+# OLMoE exp37-half agreement 1.0 PASSED; exp37-full on haiku calibration ppl 81.6 -> 84.4.
+./target/debug/weightsmithy fidelity --backend llama --model data/pretrained/smollm2-135M/model-q8_0.gguf --mode data/real-terse-q8-dir.json --prompts "Answer tersely: photosynthesis.","The capital of France is" --attach
+./target/debug/weightsmithy verify data/pretrained/smollm2-135M/model-q8_0.gguf data/real-terse-q8-dir.json --require-fidelity
+./target/debug/weightsmithy fidelity --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --mode data/olmoe-exp37-half.json --prompts "Write a haiku about the sea:","Photosynthesis in one sentence:" --attach
 ```
 
 ## Reproduce Mode v1 vs v2 (direction-first storage)

@@ -32,6 +32,24 @@ pub trait InferenceEngine {
     fn switch_modes(&mut self, modes: &[ModeFile]) -> Result<Vec<String>>;
 }
 
+/// Token-id generation source for the fidelity harness (Phase 4).
+///
+/// Unlike `InferenceEngine` (string pieces, for display), this seam works
+/// in token ids so agreement math and teacher-forced NLL are identical
+/// across backends (candle trace vs llama.cpp). Implementations:
+/// candle `TinyTransformer` (CLI-local wrapper) and `LlamaEngine`.
+pub trait TokenEngine {
+    /// Tokenize text with this engine's tokenizer/vocab.
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>>;
+    /// Greedy-generate up to `max_tokens` ids after `prompt_ids`
+    /// (generated suffix only).
+    fn generate_suffix(&mut self, prompt_ids: &[u32], max_tokens: usize) -> Result<Vec<u32>>;
+    /// Teacher-forced total NLL over `ids[1..]`; returns (nll, predicted).
+    fn nll(&mut self, ids: &[u32]) -> Result<(f64, usize)>;
+    /// Provenance string, e.g. "llama-cpp-2 0.1.161" / "candle-trace".
+    fn backend_id(&self) -> String;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GenerationOutput {
     pub text: String,

@@ -136,6 +136,10 @@ enum Cmd {
         /// Total estimated mode bytes budget (JSON estimate).
         #[arg(long, default_value_t = 100_000_000)]
         max_bytes: u64,
+        /// Noise-floor multiplier: skip tensors whose delta is within this
+        /// multiple of the estimated requant noise (0 = never skip).
+        #[arg(long, default_value_t = 1.0)]
+        noise_mult: f32,
         /// Only diff tensors whose patch/group name contains one of these
         /// substrings (comma-separated). Default: all.
         #[arg(long, value_delimiter = ',')]
@@ -362,6 +366,7 @@ fn cmd_diff_recipe(
     max_rel_err: f32,
     max_rank: usize,
     max_bytes: u64,
+    noise_mult: f32,
     tensors: Vec<String>,
     emit_script: Option<PathBuf>,
     out: PathBuf,
@@ -403,7 +408,7 @@ fn cmd_diff_recipe(
         max_rel_err,
         ranks,
         max_bytes,
-        noise_mult: 1.0,
+        noise_mult,
     };
     let mut patches = Vec::new();
     let mut reports = Vec::new();
@@ -961,8 +966,8 @@ fn real_main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::DiffRecipe { base, tuned, name, max_rel_err, max_rank, max_bytes, tensors, emit_script, out } => {
-            cmd_diff_recipe(base, tuned, name, max_rel_err, max_rank, max_bytes, tensors, emit_script, out)
+        Cmd::DiffRecipe { base, tuned, name, max_rel_err, max_rank, max_bytes, noise_mult, tensors, emit_script, out } => {
+            cmd_diff_recipe(base, tuned, name, max_rel_err, max_rank, max_bytes, noise_mult, tensors, emit_script, out)
         }
         Cmd::ExportLora { base, modes, out } => {
             #[cfg(feature = "llama")]

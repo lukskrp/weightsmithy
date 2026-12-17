@@ -324,6 +324,13 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 # 196/196 patches (attention + all 192 expert slices), 0 refused, median rel err 0.978
 # (rank-8 captures ~4% energy) — same honest answer. Report: data/diff-recipe-olmoe-layer5-report.json
 ./target/debug/weightsmithy diff-recipe --base data/pretrained/olmoe-1b-7b/olmoe-1b-7b-0924-f16.gguf --tuned data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --name olmoe-layer5-recipe --tensors blk.5.attn_q.weight,blk.5.attn_k.weight,blk.5.attn_v.weight,blk.5.attn_output.weight,blk.5.ffn_down_exps,blk.5.ffn_gate_exps,blk.5.ffn_up_exps --emit-script reproduce.sh /tmp/olmoe-layer5-mode.json
+# SQuAD-LoRA full-vs-adapter comparison (committed: data/diff-recipe-squad-comparison.json):
+# materialize the adapter into a full tuned safetensors, diff it back, and compare.
+# Recovered 210/210 patches, worst materialized-delta rel diff 3.6e-6 (f32 rounding),
+# generation identical across tuned-full / base+original / base+recovered on both prompts.
+# (--noise-mult 0: the adapter's ~0.3% drift sits below the BF16 noise heuristic.)
+./target/debug/weightsmithy import-lora --adapter data/pretrained/smollm2-135M-instruct/adapter_model.safetensors --adapter-config data/pretrained/smollm2-135M-instruct/adapter_config.json --base data/pretrained/smollm2-135M-instruct/model.safetensors --name squad-lora data/squad-lora.json
+./target/debug/weightsmithy diff-recipe --base data/pretrained/smollm2-135M-instruct/model.safetensors --tuned /tmp/smol-squad-tuned-f32.safetensors --name squad-recovered --max-rel-err 0.001 --noise-mult 0 /tmp/squad-recovered.json
 ```
 
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)

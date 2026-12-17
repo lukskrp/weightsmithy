@@ -1,0 +1,76 @@
+{
+  "comparison": "SQuAD-LoRA full-vs-adapter: diff-recipe(base, base+adapter materialized) vs original PEFT adapter",
+  "base": "data/pretrained/smollm2-135M-instruct/model.safetensors",
+  "adapter_source": "data/pretrained/smollm2-135M-instruct/adapter_model.safetensors (rank 8, lora_alpha 16)",
+  "original_mode_patches": 210,
+  "recovered_patches": 210,
+  "missing": [],
+  "extra": [],
+  "worst_rel_delta_diff": [
+    {
+      "tensor": "model.layers.0.self_attn.k_proj.weight",
+      "rel": 3.565225048079763e-06
+    },
+    {
+      "tensor": "model.layers.10.self_attn.k_proj.weight",
+      "rel": 2.029894616180447e-06
+    },
+    {
+      "tensor": "model.layers.23.self_attn.v_proj.weight",
+      "rel": 1.995980795370294e-06
+    },
+    {
+      "tensor": "model.layers.29.self_attn.v_proj.weight",
+      "rel": 1.9807289246121522e-06
+    },
+    {
+      "tensor": "model.layers.12.self_attn.k_proj.weight",
+      "rel": 1.9765544940989073e-06
+    }
+  ],
+  "median_rel_delta_diff": 9.397001642769838e-07,
+  "diff_report": {
+    "passed": true,
+    "refused": 0,
+    "unmatched": 0,
+    "total_bytes_est": 44014080,
+    "command": "diff-recipe --base <instruct safetensors> --tuned <base+adapter F32 safetensors> --name squad-recovered --max-rel-err 0.001 --noise-mult 0"
+  },
+  "generation_parity": {
+    "Question: What is photosynthesis? Answer:": {
+      "full_vs_orig": [
+        40,
+        1.0
+      ],
+      "full_vs_rec": [
+        40,
+        1.0
+      ],
+      "orig_vs_rec": [
+        40,
+        1.0
+      ],
+      "full_text": "\nA: 6000000000000000000000000000",
+      "orig_text": "\nA: 6000000000000000000000000000",
+      "rec_text": "\nA: 6000000000000000000000000000"
+    },
+    "Question: Who wrote Hamlet? Answer:": {
+      "full_vs_orig": [
+        40,
+        1.0
+      ],
+      "full_vs_rec": [
+        40,
+        1.0
+      ],
+      "orig_vs_rec": [
+        40,
+        1.0
+      ],
+      "full_text": "\nA: 1600s\nB: 1610s\nC: 1620s\nD: 1",
+      "orig_text": "\nA: 1600s\nB: 1610s\nC: 1620s\nD: 1",
+      "rec_text": "\nA: 1600s\nB: 1610s\nC: 1620s\nD: 1"
+    }
+  },
+  "verdict": "recovered mode is patch-identical (worst rel diff < 4e-6) and generation-identical on both prompts"
+}

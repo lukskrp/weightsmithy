@@ -620,6 +620,7 @@ pub struct LlamaEngine {
     backend: llama_cpp_2::llama_backend::LlamaBackend,
     model: llama_cpp_2::model::LlamaModel,
     n_ctx: u32,
+    n_gpu_layers: u32,
     seed: u64,
 }
 
@@ -681,7 +682,22 @@ impl LlamaEngine {
     ///   file, no GB rewrite, no model reload on later switches).
     /// - Anything else: temp byte-copy with all patches materialized in.
     /// Steer-add patches are refused (no activation hooks in llama.cpp).
+    /// CPU-only (0 GPU layers); see `load_with_gpu`.
     pub fn load(gguf: &Path, modes: &[ModeFile], seed: u64, n_ctx: u32) -> Result<Self> {
+        Self::load_with_gpu(gguf, modes, seed, n_ctx, 0)
+    }
+
+    /// Like `load`, with GPU offload: `n_gpu_layers` layers on GPU
+    /// (0 = CPU only; large values offload everything that fits).
+    /// Requires a CUDA-enabled build (`--features llama-cuda` on the CLI /
+    /// `cuda` on this crate); on a CPU build llama.cpp ignores the value.
+    pub fn load_with_gpu(
+        gguf: &Path,
+        modes: &[ModeFile],
+        seed: u64,
+        n_ctx: u32,
+        n_gpu_layers: u32,
+    ) -> Result<Self> {
         use llama_cpp_2::llama_backend::LlamaBackend;
         use llama_cpp_2::model::LlamaModel;
         use llama_cpp_2::model::params::LlamaModelParams;
@@ -689,7 +705,7 @@ impl LlamaEngine {
         let mut backend =
             LlamaBackend::init().map_err(|e| anyhow::anyhow!("llama backend init: {e:?}"))?;
         backend.void_logs();
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+        let model_params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
         let load_pristine = |backend: &LlamaBackend| {
             LlamaModel::load_from_file(backend, gguf, &model_params)
                 .map_err(|e| anyhow::anyhow!("llama model load {}: {e:?}", gguf.display()))
@@ -741,6 +757,7 @@ impl LlamaEngine {
             backend,
             model,
             n_ctx,
+            n_gpu_layers,
             seed,
         })
     }
@@ -776,7 +793,7 @@ impl LlamaEngine {
                 let atmp = adapter_path(&base_id, modes);
                 // A byte-patched model can't host an adapter switch: go pristine first.
                 if let Some(old_tmp) = self.tmp.take() {
-                    let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    let model_params = LlamaModelParams::default().with_n_gpu_layers(self.n_gpu_layers);
                     self.model = LlamaModel::load_from_file(&self.backend, &source, &model_params)
                         .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", source.display()))?;
                     let _ = std::fs::remove_file(&old_tmp);
@@ -812,7 +829,7 @@ impl LlamaEngine {
                 }
                 self.adapter = None;
                 if let Some(old_tmp) = self.tmp.take() {
-                    let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    let model_params = LlamaModelParams::default().with_n_gpu_layers(self.n_gpu_layers);
                     self.model = LlamaModel::load_from_file(&self.backend, &source, &model_params)
                         .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", source.display()))?;
                     let _ = std::fs::remove_file(&old_tmp);
@@ -826,7 +843,7 @@ impl LlamaEngine {
                 let (_, _, tmp) = materialize(&source, modes)?;
                 if tmp != self.tmp {
                     let load_path = tmp.clone().unwrap_or_else(|| source.clone());
-                    let model_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    let model_params = LlamaModelParams::default().with_n_gpu_layers(self.n_gpu_layers);
                     let model = LlamaModel::load_from_file(&self.backend, &load_path, &model_params)
                         .map_err(|e| anyhow::anyhow!("llama model reload {}: {e:?}", load_path.display()))?;
                     let old_tmp = std::mem::replace(&mut self.tmp, tmp);

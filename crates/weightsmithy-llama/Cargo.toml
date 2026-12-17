@@ -17,3 +17,6 @@ hex = "0.4"
 sha2 = "0.10"
 llama-cpp-2 = "0.1.161"
 llama-cpp-sys-2 = "0.1.161"
+
+[features]
+cuda = ["llama-cpp-2/cuda"]

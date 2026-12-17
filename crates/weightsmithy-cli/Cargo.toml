@@ -29,3 +29,4 @@ optional = true
 [features]
 default = []
 llama = ["dep:weightsmithy-llama"]
+llama-cuda = ["llama", "weightsmithy-llama/cuda"]

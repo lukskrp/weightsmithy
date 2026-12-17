@@ -213,7 +213,7 @@ def diff_recipe(base, tuned, name, out, *, max_rel_err=0.05, max_rank=8,
 
 def generate_real(model, prompt, *, config=None, tokenizer=None, modes=None,
                   backend=None, max_tokens=32, temperature=0.0, top_k=0,
-                  seed=42, binary=None) -> dict:
+                  seed=42, n_gpu_layers=0, binary=None) -> dict:
     """Generate with a (patched) model; returns the JSON output dict.
 
     Candle backend needs `config`/`tokenizer`; llama backend
@@ -235,6 +235,8 @@ def generate_real(model, prompt, *, config=None, tokenizer=None, modes=None,
         args += ["--temperature", str(temperature)]
     if top_k:
         args += ["--top-k", str(top_k)]
+    if n_gpu_layers:
+        args += ["--n-gpu-layers", str(n_gpu_layers)]
     args += ["--seed", str(seed)]
     return run_json(args, binary=binary)
 

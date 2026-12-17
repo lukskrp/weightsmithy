@@ -185,6 +185,9 @@ enum Cmd {
         temperature: f32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// GPU layers to offload (llama backend; needs a CUDA build). 0 = CPU.
+        #[arg(long, default_value_t = 0)]
+        n_gpu_layers: u32,
     },
     /// Measure a mode's behavior preservation: greedy agreement + perplexity drift (M4).
     /// Backend: candle (needs --config/--tokenizer) or llama (GGUF, no config needed).
@@ -220,6 +223,9 @@ enum Cmd {
         /// Write the report into the mode file (enables `verify --require-fidelity`).
         #[arg(long, default_value_t = false)]
         attach: bool,
+        /// GPU layers to offload (llama backend; needs a CUDA build). 0 = CPU.
+        #[arg(long, default_value_t = 0)]
+        n_gpu_layers: u32,
     },
     /// Generate with modes applied at load (Phase 3 wrapped engine proof).
     Generate {
@@ -312,6 +318,9 @@ enum Cmd {
         top_k: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// GPU layers to offload (llama backend; needs a CUDA build). 0 = CPU.
+        #[arg(long, default_value_t = 0)]
+        n_gpu_layers: u32,
     },
     /// Perplexity of a text under a real model (Phase B eval gate).
     Perplexity {
@@ -435,10 +444,11 @@ fn fidelity_llama(
     calibration: &str,
     max_tokens: usize,
     seed: u64,
+    n_gpu_layers: u32,
 ) -> Result<(f32, f32, f32, String, Option<String>)> {
     use weightsmithy_engine::{InferenceEngine, TokenEngine};
     let arch = weightsmithy_llama::gguf_arch(model).ok();
-    let mut eng = weightsmithy_llama::LlamaEngine::load(model, &[], seed, 2048)?;
+    let mut eng = weightsmithy_llama::LlamaEngine::load_with_gpu(model, &[], seed, 2048, n_gpu_layers)?;
     let backend_id = eng.backend_id();
     let mut base_outs = Vec::new();
     for p in prompts {
@@ -470,6 +480,7 @@ fn fidelity_llama(
     _calibration: &str,
     _max_tokens: usize,
     _seed: u64,
+    _n_gpu_layers: u32,
 ) -> Result<(f32, f32, f32, String, Option<String>)> {
     anyhow::bail!("fidelity --backend llama requires building with --features llama (pulls the C++ toolchain)")
 }
@@ -1137,7 +1148,7 @@ fn real_main() -> Result<()> {
                 anyhow::bail!("export-lora requires building with --features llama (shares the adapter writer with the llama backend)");
             }
         }
-        Cmd::LlamaSwitch { model, modes_a, modes_b, prompt, max_tokens, temperature, seed } => {
+        Cmd::LlamaSwitch { model, modes_a, modes_b, prompt, max_tokens, temperature, seed, n_gpu_layers } => {
             #[cfg(feature = "llama")]
             {
                 use weightsmithy_engine::InferenceEngine;
@@ -1151,7 +1162,7 @@ fn real_main() -> Result<()> {
                 };
                 let a = load_set(&modes_a)?;
                 let b = load_set(&modes_b)?;
-                let mut eng = LlamaEngine::load(&model, &a, seed, 2048)?;
+                let mut eng = LlamaEngine::load_with_gpu(&model, &a, seed, 2048, n_gpu_layers)?;
                 let t0 = std::time::Instant::now();
                 let out_a = eng.generate(&prompt, max_tokens, temperature)?;
                 let gen_a_ms = t0.elapsed().as_millis();
@@ -1174,11 +1185,11 @@ fn real_main() -> Result<()> {
             }
             #[cfg(not(feature = "llama"))]
             {
-                let _ = (&model, &modes_a, &modes_b, &prompt, &max_tokens, &temperature, &seed);
+                let _ = (&model, &modes_a, &modes_b, &prompt, &max_tokens, &temperature, &seed, &n_gpu_layers);
                 anyhow::bail!("llama-switch requires building with --features llama (pulls the C++ toolchain)");
             }
         }
-        Cmd::Fidelity { model, backend, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach } => {
+        Cmd::Fidelity { model, backend, config, tokenizer, mode, prompts, calibration, max_tokens, seed, max_ppl_delta_frac, min_agreement, attach, n_gpu_layers } => {
             anyhow::ensure!(!prompts.is_empty(), "need at least one --prompts entry");
             let m = weightsmithy_modes::load(&mode)?;
             let ext = model.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
@@ -1193,7 +1204,7 @@ fn real_main() -> Result<()> {
                     let tokenizer = tokenizer.context("--tokenizer is required for the candle backend")?;
                     fidelity_candle(&model, &config, &tokenizer, &m, &prompts, &calibration, max_tokens, seed)?
                 }
-                "llama" => fidelity_llama(&model, &m, &prompts, &calibration, max_tokens, seed)?,
+                "llama" => fidelity_llama(&model, &m, &prompts, &calibration, max_tokens, seed, n_gpu_layers)?,
                 other => anyhow::bail!("unknown backend '{other}' (expected 'candle' or 'llama')"),
             };
             let ppl_delta_frac = (patched_ppl - base_ppl) / base_ppl.max(1e-9);
@@ -1321,7 +1332,7 @@ fn real_main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
-        Cmd::GenerateReal { model, config, tokenizer, prompt, modes, backend, max_tokens, temperature, top_k, seed } => {
+        Cmd::GenerateReal { model, config, tokenizer, prompt, modes, backend, max_tokens, temperature, top_k, seed, n_gpu_layers } => {
             if backend == "llama" {
                 #[cfg(feature = "llama")]
                 {
@@ -1329,14 +1340,14 @@ fn real_main() -> Result<()> {
                     for p in &modes {
                         loaded.push(weightsmithy_modes::load(p)?);
                     }
-                    let mut eng = weightsmithy_llama::LlamaEngine::load(&model, &loaded, seed, 2048)?;
+                    let mut eng = weightsmithy_llama::LlamaEngine::load_with_gpu(&model, &loaded, seed, 2048, n_gpu_layers)?;
                     let out = eng.generate(&prompt, max_tokens, temperature)?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                     return Ok(());
                 }
                 #[cfg(not(feature = "llama"))]
                 {
-                    let _ = (&model, &modes, &seed);
+                    let _ = (&model, &modes, &seed, &n_gpu_layers);
                     anyhow::bail!("backend 'llama' requires building with --features llama (pulls the C++ toolchain)");
                 }
             }

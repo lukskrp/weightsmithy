@@ -268,10 +268,16 @@ already forced repo-wide (`.cargo/config.toml`); set per shell:
 `$env:LIBCLANG_PATH="C:\Program Files\LLVM\bin"`, `$env:CMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded"`.
 Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cpp, ~2 min first time).
 
+GPU offload (optional): build with `--features llama-cuda` instead (needs the CUDA
+toolkit on PATH / `$CUDA_PATH`; compiles ggml-cuda, several minutes first time), then
+pass `--n-gpu-layers N` (0 = CPU; a large N offloads every layer that fits VRAM) to
+`generate-real`, `llama-switch`, or `fidelity --backend llama`:
+
 ```sh
 # same Q8_0 GGUF, greedy both backends — first 10 tokens identical, then natural kernel drift
 ./target/debug/weightsmithy generate-real --model data/pretrained/smollm2-135M/model-q8_0.gguf --config ... --tokenizer ... --prompt "The capital of France is" --max-tokens 16
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/smollm2-135M/model-q8_0.gguf --prompt "The capital of France is" --max-tokens 16
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf --prompt "Write a haiku about the sea:" --max-tokens 40 --n-gpu-layers 99  # CUDA build: full offload
 # no-reload switching: LoRA-only modes apply as a runtime adapter (KB file, no model rewrite).
 # generate-real prints "using runtime LoRA adapter" and applies it per fresh context;
 # byte-for-byte identical tokens to the rematerialized path on the same edit:

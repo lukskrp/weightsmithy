@@ -2051,9 +2051,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "half",
+ "hex",
  "safetensors 0.4.5",
  "serde",
  "serde_json",
+ "sha2",
  "weightsmithy-core",
 ]
 

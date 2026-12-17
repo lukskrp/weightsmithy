@@ -8,5 +8,9 @@ weightsmithy-core = { path = "../weightsmithy-core" }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-safetensors = "0.4"
 half = "2"
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]
+safetensors = "0.4"

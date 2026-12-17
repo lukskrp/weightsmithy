@@ -322,7 +322,8 @@ fn open_any(path: &PathBuf) -> Result<Box<dyn BaseWeights>> {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    if ext == "safetensors" {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if path.is_dir() || ext == "safetensors" || fname.ends_with(".safetensors.index.json") {
         let w = weightsmithy_loader_safetensors::SafeTensorsWeights::open(path)?;
         Ok(Box::new(w))
     } else if ext == "gguf" {

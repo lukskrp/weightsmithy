@@ -358,6 +358,18 @@ Binary discovery: `$WEIGHTSMITHY_BIN`, bundled `weightsmithy/_bin/`, `PATH`, the
 repo `target/debug|release` builds. Worked example: `python/examples/peft_to_mode.py`
 (and the matching `.ipynb`).
 
+Platform wheel with the binary bundled (CI in `.github/workflows/wheels.yml`):
+
+```sh
+python python/scripts/build_wheel.py          # core binary; add --llama for the llama.cpp backend
+pip install python/dist/weightsmithy-0.1.0-*.whl
+```
+
+Sharded checkpoints: the safetensors loader accepts a shard directory or a
+`model.safetensors.index.json` directly (headers parsed by seek, tensor bytes
+read on demand — no whole-checkpoint residency), e.g.
+`weightsmithy stats data/pretrained/olmoe-1b-7b-hf/` or with the index path.
+
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)
 
 ```sh

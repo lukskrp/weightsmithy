@@ -3,6 +3,8 @@ __pycache__/
 *.egg-info/
 python/build/
 python/dist/
+python/weightsmithy/_bin/*
+!python/weightsmithy/_bin/.gitkeep
 *.snap
 data/pretrained/
 # Regenerable via `import-lora` (see README); too large to version.

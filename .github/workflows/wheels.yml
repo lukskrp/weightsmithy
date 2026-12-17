@@ -41,24 +41,12 @@ jobs:
             brew install llvm cmake
             echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           fi
-      - name: Install CUDA toolkit (cuda flavor, Windows)
-        if: matrix.flavor == 'cuda' && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
-            choco install -y cuda-toolkit
-          }
-          nvcc --version
-          $cudaRoot = (Get-Command nvcc).Source | Split-Path | Split-Path
-          echo "CUDA_PATH=$cudaRoot" >> $env:GITHUB_ENV
-      - name: Install CUDA toolkit (cuda flavor, Linux)
-        if: matrix.flavor == 'cuda' && runner.os == 'Linux'
-        shell: bash
-        run: |
-          if ! command -v nvcc >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y nvidia-cuda-toolkit
-          fi
-          nvcc --version
+      - name: Install CUDA toolkit (cuda flavor)
+        if: matrix.flavor == 'cuda'
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: '12.8.0'
+          method: 'network'
       - name: Build wheel with bundled CLI binary
         shell: bash
         run: |

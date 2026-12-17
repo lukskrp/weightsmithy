@@ -370,6 +370,11 @@ Sharded checkpoints: the safetensors loader accepts a shard directory or a
 read on demand — no whole-checkpoint residency), e.g.
 `weightsmithy stats data/pretrained/olmoe-1b-7b-hf/` or with the index path.
 
+Hub fetch/push (`pip install "weightsmithy[hub]"`): `ws.hub_fetch(...)` downloads
+models/files, `ws.push_mode(...)` uploads a mode (creating the repo if needed),
+and `diff-recipe --base-repo/--tuned-repo` makes the emitted reproduce script
+fetch its inputs from the Hub first.
+
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)
 
 ```sh

@@ -43,12 +43,15 @@ def find_binary(binary: Optional[str | os.PathLike] = None) -> str:
         candidates.append(Path(env))
     pkg = Path(__file__).resolve().parent
     exe = "weightsmithy.exe" if os.name == "nt" else "weightsmithy"
+    # Repo-checkout builds win over a stale bundled _bin from an old wheel build.
+    repo = pkg.parents[1]
+    if (repo / "Cargo.toml").is_file():
+        candidates.append(repo / "target" / "debug" / exe)
+        candidates.append(repo / "target" / "release" / exe)
     candidates.append(pkg / "_bin" / exe)
     which = shutil.which("weightsmithy")
     if which:
         candidates.append(Path(which))
-    # Repo-checkout fallback: <repo>/python/weightsmithy -> <repo>/target/...
-    repo = pkg.parents[1]
     candidates.append(repo / "target" / "debug" / exe)
     candidates.append(repo / "target" / "release" / exe)
     for c in candidates:
@@ -179,7 +182,8 @@ def export_lora(base, modes, out, binary=None) -> str:
 
 def diff_recipe(base, tuned, name, out, *, max_rel_err=0.05, max_rank=8,
                 max_bytes=100_000_000, noise_mult=1.0, tensors=None,
-                emit_script=None, binary=None) -> dict:
+                emit_script=None, base_repo=None, tuned_repo=None,
+                binary=None) -> dict:
     """Diff a finetune against its original; returns the recipe report.
 
     The CLI writes the mode even when the recipe is incomplete/refused and
@@ -199,6 +203,10 @@ def diff_recipe(base, tuned, name, out, *, max_rel_err=0.05, max_rank=8,
         args += ["--tensors", ",".join(str(t) for t in tensors)]
     if emit_script is not None:
         args += ["--emit-script", str(emit_script)]
+    if base_repo is not None:
+        args += ["--base-repo", str(base_repo)]
+    if tuned_repo is not None:
+        args += ["--tuned-repo", str(tuned_repo)]
     args.append(str(out))
     return run_json(args, binary=binary, check=False)
 
@@ -231,6 +239,63 @@ def generate_real(model, prompt, *, config=None, tokenizer=None, modes=None,
     return run_json(args, binary=binary)
 
 
+# ---------------------------------------------------------------------------
+# Hugging Face Hub fetch/push (optional dep: weightsmithy[hub])
+# ---------------------------------------------------------------------------
+
+def _hf_module(hf=None):
+    if hf is not None:
+        return hf
+    try:
+        import huggingface_hub
+        return huggingface_hub
+    except ImportError as e:
+        raise WeightSmithyError(
+            "huggingface_hub is not installed; install with `pip install weightsmithy[hub]`"
+        ) from e
+
+
+def hub_fetch(repo_id, filename=None, local_dir=None, revision=None, hf=None) -> str:
+    """Download a model/file from the Hub; returns the local path.
+
+    With `filename`: single-file download (`hf_hub_download`). Without:
+    whole-repo snapshot (`snapshot_download`). Uses $HF_TOKEN if set by the
+    hub library itself.
+    """
+    mod = _hf_module(hf)
+    try:
+        if filename:
+            return str(mod.hf_hub_download(repo_id=repo_id, filename=filename,
+                                           local_dir=local_dir, revision=revision))
+        return str(mod.snapshot_download(repo_id=repo_id, local_dir=local_dir,
+                                         revision=revision))
+    except Exception as e:
+        raise WeightSmithyError(f"hub fetch failed for {repo_id}: {e}") from e
+
+
+def push_mode(mode_path, repo_id, *, path_in_repo=None, commit_message=None,
+              token=None, private=None, create=True, hf=None) -> str:
+    """Upload a mode file to a Hub repo (creating it if needed).
+
+    Returns the upload result (commit URL/handle as str). Needs a token with
+    write access: pass `token=` or set $HF_TOKEN.
+    """
+    mod = _hf_module(hf)
+    api = mod.HfApi(token=token)
+    try:
+        if create:
+            api.create_repo(repo_id, private=private, exist_ok=True)
+        result = api.upload_file(
+            path_or_fileobj=str(mode_path),
+            path_in_repo=path_in_repo or os.path.basename(str(mode_path)),
+            repo_id=repo_id,
+            commit_message=commit_message or f"Add {os.path.basename(str(mode_path))} (WeightSmithy mode)",
+        )
+    except Exception as e:
+        raise WeightSmithyError(f"hub push failed for {repo_id}: {e}") from e
+    return str(result)
+
+
 def console_main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point for the `weightsmithy` console script (passthrough)."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -252,5 +317,7 @@ __all__ = [
     "export_lora",
     "diff_recipe",
     "generate_real",
+    "hub_fetch",
+    "push_mode",
     "console_main",
 ]

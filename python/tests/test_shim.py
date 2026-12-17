@@ -71,6 +71,72 @@ class TestShim(unittest.TestCase):
         self.assertEqual(len(rec["patches"]), 1)
         self.assertEqual(rec["patches"][0]["lora"]["rank"], 1)
 
+    def test_diff_recipe_script_hub_fetch_lines(self):
+        base_vals = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+        base = os.path.join(self.dir, "base.safetensors")
+        save_file({"w": base_vals}, base)
+        tuned = os.path.join(self.dir, "tuned.safetensors")
+        save_file({"w": base_vals + 0.1}, tuned)
+        script = os.path.join(self.dir, "reproduce.sh")
+        ws.diff_recipe(base, tuned, "hub-test", os.path.join(self.dir, "r.json"),
+                       max_rel_err=0.5, noise_mult=0, emit_script=script,
+                       base_repo="org/base-model", tuned_repo="org/tuned-model")
+        with open(script, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn('huggingface-cli download "org/base-model" "base.safetensors"', text)
+        self.assertIn('huggingface-cli download "org/tuned-model" "tuned.safetensors"', text)
+
+
+class TestHubHelpers(unittest.TestCase):
+    def _fake_hf(self):
+        calls = {}
+
+        class FakeApi:
+            def __init__(self, token=None):
+                calls["token"] = token
+
+            def create_repo(self, repo_id, private=None, exist_ok=False):
+                calls["create_repo"] = (repo_id, private, exist_ok)
+
+            def upload_file(self, path_or_fileobj, path_in_repo, repo_id, commit_message):
+                calls["upload_file"] = (path_or_fileobj, path_in_repo, repo_id, commit_message)
+                return f"https://huggingface.co/{repo_id}/blob/main/{path_in_repo}"
+
+        import types
+
+        fake = types.SimpleNamespace()
+        fake.HfApi = FakeApi
+
+        def download(**kw):
+            calls["download"] = kw
+            return "/dl/file"
+
+        def snapshot(**kw):
+            calls["snapshot"] = kw
+            return "/dl/repo"
+
+        fake.hf_hub_download = download
+        fake.snapshot_download = snapshot
+        return fake, calls
+
+    def test_hub_fetch_file_and_snapshot(self):
+        fake, calls = self._fake_hf()
+        p = ws.hub_fetch("org/model", filename="model.safetensors", local_dir="/x", hf=fake)
+        self.assertEqual(p, "/dl/file")
+        self.assertEqual(calls["download"]["repo_id"], "org/model")
+        self.assertEqual(calls["download"]["filename"], "model.safetensors")
+        p2 = ws.hub_fetch("org/model", hf=fake)
+        self.assertEqual(p2, "/dl/repo")
+        self.assertIn("snapshot", calls)
+
+    def test_push_mode_creates_and_uploads(self):
+        fake, calls = self._fake_hf()
+        url = ws.push_mode("/tmp/my-mode.json", "org/modes", token="hf_test", hf=fake)
+        self.assertEqual(calls["token"], "hf_test")
+        self.assertEqual(calls["create_repo"][0], "org/modes")
+        self.assertEqual(calls["upload_file"][1], "my-mode.json")
+        self.assertIn("org/modes", url)
+
 
 if __name__ == "__main__":
     unittest.main()

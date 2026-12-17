@@ -13,6 +13,9 @@ authors = [{ name = "WeightSmithy contributors" }]
 keywords = ["llm", "lora", "peft", "gguf", "safetensors", "finetune"]
 dependencies = []
 
+[project.optional-dependencies]
+hub = ["huggingface_hub>=0.20"]
+
 [project.scripts]
 weightsmithy = "weightsmithy._core:console_main"
 

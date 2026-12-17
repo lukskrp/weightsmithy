@@ -38,3 +38,19 @@ print(report["passed"])
 See `examples/peft_to_mode.py` (and the matching notebook) for the full
 SQuAD-LoRA worked example, and the top-level README for `diff-recipe`
 (original -> finetune) usage.
+
+## Hub fetch/push (optional)
+
+```sh
+pip install "weightsmithy[hub]"
+```
+
+```python
+import weightsmithy as ws
+ws.hub_fetch("org/base-model", filename="model.safetensors", local_dir=".")
+ws.push_mode("my-mode.json", "org/my-modes")   # creates the repo if needed; uses $HF_TOKEN
+recipe = ws.diff_recipe("model.safetensors", "tuned.safetensors", "r", "recipe.json",
+                        emit_script="reproduce.sh",
+                        base_repo="org/base-model", tuned_repo="org/tuned-model")
+# reproduce.sh now starts with huggingface-cli download lines for both inputs.
+```

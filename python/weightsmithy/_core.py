@@ -64,6 +64,24 @@ def find_binary(binary: Optional[str | os.PathLike] = None) -> str:
     )
 
 
+def _child_env(binary: str) -> dict:
+    """Child-process env with bundled CUDA libs (if any) on the loader path.
+
+    CUDA-flavored wheels ship cublas/cudart beside the exe in `_bin/`;
+    Windows finds them via the exe dir + PATH, Linux needs LD_LIBRARY_PATH.
+    """
+    env = dict(os.environ)
+    bindir = Path(binary).resolve().parent
+    has_cuda_libs = any(bindir.glob("*cublas*")) or any(bindir.glob("*cudart*"))
+    if has_cuda_libs:
+        if os.name == "nt":
+            env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        else:
+            prev = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = str(bindir) + (os.pathsep + prev if prev else "")
+    return env
+
+
 def run_cli(args: Sequence[str], binary: Optional[str | os.PathLike] = None,
             check: bool = True) -> subprocess.CompletedProcess:
     exe = find_binary(binary)
@@ -74,6 +92,7 @@ def run_cli(args: Sequence[str], binary: Optional[str | os.PathLike] = None,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=_child_env(exe),
     )
     if check and proc.returncode != 0:
         raise WeightSmithyError(
@@ -302,7 +321,7 @@ def console_main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point for the `weightsmithy` console script (passthrough)."""
     args = list(sys.argv[1:] if argv is None else argv)
     exe = find_binary()
-    proc = subprocess.run([exe, *args])
+    proc = subprocess.run([exe, *args], env=_child_env(exe))
     return proc.returncode
 
 

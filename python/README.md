@@ -11,13 +11,16 @@ pip install ./python          # from the repo root; installs the `weightsmithy` 
 ```
 
 Wheels bundle the Rust binary (`weightsmithy/_bin/`): the default flavor is
-core-only (2.9 MB); the `+llama` flavor adds the llama.cpp backend (4.8 MB,
-needs `--backend llama` support at runtime):
+core-only (2.9 MB); `+llama` adds the llama.cpp backend (4.8 MB);
+`+llama.cuda` additionally offloads to NVIDIA GPUs and bundles the CUDA
+runtime libraries (cublas/cudart, ~200 MB compressed — no toolkit install
+needed, just a recent NVIDIA driver):
 
 ```sh
 pip install dist/weightsmithy-0.1.0-cp311-cp311-win_amd64.whl            # core
-pip install dist/weightsmithy-0.1.0+llama-cp311-cp311-win_amd64.whl      # +llama
-python python/scripts/build_wheel.py [--llama]   # rebuild either flavor
+pip install dist/weightsmithy-0.1.0+llama-cp311-cp311-win_amd64.whl      # +llama (CPU)
+pip install dist/weightsmithy-0.1.0+llama.cuda-cp311-cp311-win_amd64.whl # +llama.cuda (GPU)
+python python/scripts/build_wheel.py [--llama] [--cuda]   # rebuild a flavor
 ```
 
 Without a wheel, point the shim at a binary with `$WEIGHTSMITHY_BIN`, put

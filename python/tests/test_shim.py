@@ -35,6 +35,22 @@ class TestShim(unittest.TestCase):
         save_file({"layer0.weight": np.array(values, dtype=np.float32).reshape(2, 2)}, path)
         return path
 
+    def test_child_env_prepends_bundled_cuda_libs(self):
+        bindir = self.dir
+        exe = os.path.join(bindir, "weightsmithy.exe" if os.name == "nt" else "weightsmithy")
+        open(exe, "w").close()
+        open(os.path.join(bindir, "cublas_fake.dll"), "w").close()
+        env = ws._core._child_env(exe)
+        key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+        self.assertEqual(env[key].split(os.pathsep)[0], bindir)
+        # Without bundled libs the loader path is untouched.
+        clean_dir = os.path.join(bindir, "clean")
+        os.mkdir(clean_dir)
+        exe2 = os.path.join(clean_dir, "weightsmithy")
+        open(exe2, "w").close()
+        clean = ws._core._child_env(exe2)
+        self.assertNotEqual((clean.get(key) or "").split(os.pathsep)[0], clean_dir)
+
     def test_load_save_mode_roundtrip(self):
         mode = {"name": "m", "base_sha256": "sha256:x", "format_version": 1, "patches": []}
         p = os.path.join(self.dir, "m.json")

@@ -1,12 +1,15 @@
 """Build a platform wheel with the Rust CLI binary bundled in.
 
 Usage (from anywhere):
-    python python/scripts/build_wheel.py [--llama]
+    python python/scripts/build_wheel.py [--llama] [--cuda]
 
-Steps: cargo build --release (-p weightsmithy-cli [--features llama]),
-copy the binary into python/weightsmithy/_bin/, then `pip wheel`.
-The resulting wheel is platform-tagged (win_amd64 / manylinux / macosx)
-because it carries the native binary as package data.
+Flavors: core (default), llama (--llama), cuda (--cuda, implies llama).
+Steps: cargo build --release (-p weightsmithy-cli [--features llama[-cuda]]),
+copy the binary into python/weightsmithy/_bin/ (plus CUDA runtime libs for
+the cuda flavor), then `pip wheel`. The resulting wheel is platform-tagged
+(win_amd64 / manylinux / macosx) because it carries the native binary as
+package data. CUDA arch list: $WEIGHTSMITHY_CUDA_ARCHS or $CMAKE_CUDA_ARCHITECTURES,
+default "80;86;89;90".
 """
 
 import os
@@ -21,8 +24,37 @@ BIN_DIR = PYDIR / "weightsmithy" / "_bin"
 EXE = "weightsmithy.exe" if os.name == "nt" else "weightsmithy"
 
 
+def _cuda_runtime_libs(env) -> list:
+    """Locate CUDA runtime libraries to bundle (cublas family)."""
+    cuda_path = env.get("CUDA_PATH")
+    roots = []
+    if cuda_path:
+        roots.append(Path(cuda_path))
+    if os.name == "nt":
+        base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        if base.is_dir():
+            roots.extend(sorted(base.glob("v*"), reverse=True))
+        lib_dirs = [r / "bin" / "x64" for r in roots]
+        pats = ["cublas*.dll", "cudart*.dll"]
+    else:
+        roots += [Path("/usr/local/cuda"), Path("/usr/lib/x86_64-linux-gnu")]
+        lib_dirs = [r / "lib64" for r in roots[:1]] + roots[1:]
+        pats = ["libcublas.so*", "libcublasLt.so*", "libcudart.so*"]
+    found = []
+    for d in lib_dirs:
+        if not d.is_dir():
+            continue
+        for pat in pats:
+            found.extend(sorted(d.glob(pat)))
+        if found:
+            break
+    return found
+
+
 def main() -> int:
-    llama = "--llama" in sys.argv[1:] or os.environ.get("WEIGHTSMITHY_LLAMA") == "1"
+    argv = sys.argv[1:]
+    cuda = "--cuda" in argv or os.environ.get("WEIGHTSMITHY_CUDA") == "1"
+    llama = cuda or "--llama" in argv or os.environ.get("WEIGHTSMITHY_LLAMA") == "1"
     env = dict(os.environ)
     env.setdefault("CARGO_INCREMENTAL", "0")
     if llama:
@@ -35,8 +67,17 @@ def main() -> int:
                 env.setdefault("LIBCLANG_PATH", llvm_bin)
             env.setdefault("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded")
             env.setdefault("RUSTFLAGS", "-C target-feature=+crt-static")
+    if cuda:
+        env["WEIGHTSMITHY_CUDA_WHEEL"] = "1"
+        archs = (os.environ.get("WEIGHTSMITHY_CUDA_ARCHS")
+                 or os.environ.get("CMAKE_CUDA_ARCHITECTURES")
+                 or "80;86;89;90")
+        env["CMAKE_CUDA_ARCHITECTURES"] = archs
+        print(f"CUDA architectures: {archs}", flush=True)
     cmd = ["cargo", "build", "--release", "-p", "weightsmithy-cli"]
-    if llama:
+    if cuda:
+        cmd += ["--features", "llama-cuda"]
+    elif llama:
         cmd += ["--features", "llama"]
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
@@ -45,6 +86,22 @@ def main() -> int:
     dst = BIN_DIR / EXE
     shutil.copy2(src, dst)
     print(f"bundled {src} -> {dst}", flush=True)
+    # CUDA runtime libs travel with the exe in _bin/ (Windows loader finds
+    # them beside the exe; Linux via the shim's LD_LIBRARY_PATH injection).
+    for stale in BIN_DIR.glob("*cublas*"):
+        stale.unlink()
+    for stale in BIN_DIR.glob("*cudart*"):
+        stale.unlink()
+    if cuda:
+        libs = _cuda_runtime_libs(env)
+        if not libs:
+            raise SystemExit("cuda flavor: no CUDA runtime libs found (set CUDA_PATH)")
+        for lib in libs:
+            # Skip symlinked version chains' duplicates by real filename.
+            target = BIN_DIR / lib.name
+            if not target.exists():
+                shutil.copy2(lib, target)
+                print(f"bundled CUDA lib {lib.name} ({lib.stat().st_size // (1024*1024)} MB)", flush=True)
     dist = PYDIR / "dist"
     dist.mkdir(exist_ok=True)
     wheel_cmd = [sys.executable, "-m", "pip", "wheel", str(PYDIR), "-w", str(dist), "--no-deps"]

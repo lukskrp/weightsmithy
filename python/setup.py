@@ -28,6 +28,8 @@ class bdist_wheel(_BW):
 # env override wins, then the llama flavor suffix, then the base version.
 if os.environ.get("WEIGHTSMITHY_VERSION"):
     VERSION = os.environ["WEIGHTSMITHY_VERSION"]
+elif os.environ.get("WEIGHTSMITHY_CUDA_WHEEL") == "1":
+    VERSION = "0.1.0+llama.cuda"
 elif os.environ.get("WEIGHTSMITHY_LLAMA_WHEEL") == "1":
     VERSION = "0.1.0+llama"
 else:

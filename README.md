@@ -378,6 +378,7 @@ carries a `+llama` local version so flavors never collide):
 ```sh
 python python/scripts/build_wheel.py          # core wheel (2.9 MB)
 python python/scripts/build_wheel.py --llama  # llama wheel (4.8 MB, --backend llama works)
+python python/scripts/build_wheel.py --cuda   # +llama.cuda wheel (438 MB, bundled CUDA runtime)
 pip install python/dist/weightsmithy-0.1.0*.whl
 ```
 

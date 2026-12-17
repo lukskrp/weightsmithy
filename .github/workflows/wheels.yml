@@ -9,19 +9,24 @@ jobs:
   wheel:
     name: wheel (${{ matrix.os }}, ${{ matrix.flavor }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        flavor: [core, llama]
+        flavor: [core, llama, cuda]
+        exclude:
+          # CUDA is unavailable on Apple Silicon runners.
+          - os: macos-latest
+            flavor: cuda
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install C++ toolchain (llama flavor only)
-        if: matrix.flavor == 'llama'
+      - name: Install C++ toolchain (llama/cuda flavors)
+        if: matrix.flavor != 'core'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -36,14 +41,36 @@ jobs:
             brew install llvm cmake
             echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           fi
+      - name: Install CUDA toolkit (cuda flavor, Windows)
+        if: matrix.flavor == 'cuda' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
+            choco install -y cuda-toolkit
+          }
+          nvcc --version
+          $cudaRoot = (Get-Command nvcc).Source | Split-Path | Split-Path
+          echo "CUDA_PATH=$cudaRoot" >> $env:GITHUB_ENV
+      - name: Install CUDA toolkit (cuda flavor, Linux)
+        if: matrix.flavor == 'cuda' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v nvcc >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y nvidia-cuda-toolkit
+          fi
+          nvcc --version
       - name: Build wheel with bundled CLI binary
         shell: bash
         run: |
-          if [ "${{ matrix.flavor }}" = "llama" ]; then
+          if [ "${{ matrix.flavor }}" = "cuda" ]; then
+            python python/scripts/build_wheel.py --cuda
+          elif [ "${{ matrix.flavor }}" = "llama" ]; then
             python python/scripts/build_wheel.py --llama
           else
             python python/scripts/build_wheel.py
           fi
+          ls -la python/dist
+          ls -la python/weightsmithy/_bin
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.flavor }}

@@ -57,8 +57,17 @@ jobs:
             brew install llvm cmake
             echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           fi
-      - name: Install CUDA toolkit (cuda flavor)
-        if: matrix.flavor == 'cuda'
+      - name: Install CUDA toolkit (cuda flavor, Windows)
+        if: matrix.flavor == 'cuda' && runner.os == 'Windows'
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+          # Default network install omits the cublas runtime DLLs we bundle;
+          # request them explicitly (VS integration kept for the VS generator).
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+      - name: Install CUDA toolkit (cuda flavor, Linux)
+        if: matrix.flavor == 'cuda' && runner.os == 'Linux'
         uses: Jimver/cuda-toolkit@v0.2.35
         with:
           cuda: '12.8.0'

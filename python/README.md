@@ -16,14 +16,13 @@ Wheels bundle the Rust binary (`weightsmithy/_bin/`):
 |---|---|---|---|---|
 | core | `0.1.0` | 2.9 MB | — | candle backend only |
 | llama | `0.1.0+llama` | 4.8 MB | — | + llama.cpp (CPU) |
-| cuda | `0.1.0+llama.cuda` | 438 MB | NVIDIA | + CUDA runtime bundled (cublas/cudart); Windows/Linux only |
+| cuda | `0.1.0+llama.cuda` | 438 MB | NVIDIA | + CUDA runtime bundled (cublas/cudart); Windows/Linux only (Linux wheel ~1.3 GB — `libcublasLt.so.12` alone is 716 MB) |
 
 The cuda flavor offloads to NVIDIA GPUs (`--n-gpu-layers`) and bundles the
 CUDA runtime libraries — no toolkit install needed, just a recent NVIDIA
-driver (≥ 550 recommended; the bundled runtime is CUDA 13.x on Windows
-builds, 12.x on Linux CI builds — any newer driver works). Local proof
-builds used a single architecture (`sm_86`); CI wheels target
-`80;86;89;90` and may differ slightly in size:
+driver (≥ 570 recommended; CI wheels bundle CUDA 12.8 — any newer driver
+works). Local proof builds used a single architecture (`sm_86`) and CUDA
+13.3; CI wheels target `80;86;89;90`:
 
 ```sh
 pip install dist/weightsmithy-0.1.0-cp311-cp311-win_amd64.whl            # core

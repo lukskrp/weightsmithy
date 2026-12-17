@@ -45,7 +45,9 @@ def _cuda_runtime_libs(env) -> list:
         base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
         if base.is_dir():
             roots.extend(sorted(base.glob("v*"), reverse=True))
-        lib_dirs = [r / "bin" / "x64" for r in roots]
+        lib_dirs = []
+        for r in roots:
+            lib_dirs += [r / "bin" / "x64", r / "bin"]
         pats = ["cublas*.dll", "cudart*.dll"]
     else:
         roots += [Path("/usr/local/cuda"), Path("/usr/lib/x86_64-linux-gnu")]
@@ -59,6 +61,9 @@ def _cuda_runtime_libs(env) -> list:
             found.extend(sorted(d.glob(pat)))
         if found:
             break
+    if not found:
+        print(f"CUDA runtime lib search: roots={[str(r) for r in roots]}", flush=True)
+        print(f"CUDA runtime lib search: dirs={[str(d) for d in lib_dirs]}", flush=True)
     if os.name == "nt":
         return [(p, p.name) for p in found]
     groups = {}

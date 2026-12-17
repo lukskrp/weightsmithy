@@ -326,14 +326,19 @@ pub fn is_router_tensor(name: &str) -> bool {
 /// side, which emits exactly this layout.
 ///
 /// `adapter` maps tensor name -> (logical shape, flat f32) as the GGUF loader
-/// reports them: pairs `{base}.lora_a` with logical shape `(rank, in)` and
-/// `{base}.lora_b` with `(out, rank)`. `file_alpha` is the file-level
-/// `adapter.lora.alpha` (llama.cpp applies `file_alpha/rank` at apply time,
-/// so each patch takes `alpha = file_alpha` and the math matches exactly).
-/// A missing alpha (`0.0`, i.e. no such metadata) means "no file scaling",
-/// so each patch takes `alpha = rank` (scale 1.0). Patch tensor names keep
-/// the GGUF `{base}` form; the caller remaps to HF names when the base is a
-/// safetensors model (see [`gguf_to_hf_adapter_name`]).
+/// reports them. 2-D pairs are plain LoRA: `{base}.lora_a` with
+/// `(rank, in)` and `{base}.lora_b` with `(out, rank)`. 3-D pairs are MoE
+/// expert tensors: logical `(E, rank, in)` / `(E, out, rank)` — one shared or
+/// per-expert pair per expert, exactly what the writer emits (see
+/// `write_lora_adapter`); uniform stacks fold back to a single whole-stack
+/// patch, varying experts become `.E{n}` per-expert patches.
+/// `file_alpha` is the file-level `adapter.lora.alpha` (llama.cpp applies
+/// `file_alpha/rank` at apply time, so each patch takes `alpha = file_alpha`
+/// and the math matches exactly). A missing alpha (`0.0`, i.e. no such
+/// metadata) means "no file scaling", so each patch takes `alpha = rank`
+/// (scale 1.0). Patch tensor names keep the GGUF `{base}` form; the caller
+/// remaps to HF names when the base is a safetensors model
+/// (see [`gguf_to_hf_adapter_name`]).
 pub fn import_gguf_lora(
     adapter: &HashMap<String, (Vec<usize>, Vec<f32>)>,
     file_alpha: f32,
@@ -382,10 +387,50 @@ pub fn import_gguf_lora(
             a.with_context(|| format!("tensor '{tensor}': lora_a missing its lora_b"))?;
         let (b_shape, b_data) =
             b.with_context(|| format!("tensor '{tensor}': lora_b missing its lora_a"))?;
-        if a_shape.len() != 2 || b_shape.len() != 2 {
+        if a_shape.len() != b_shape.len() || (a_shape.len() != 2 && a_shape.len() != 3) {
             anyhow::bail!(
-                "tensor '{tensor}': LoRA factors must be 2-D, got A={a_shape:?} B={b_shape:?}"
+                "tensor '{tensor}': LoRA factors must be 2-D or 3-D (experts), got A={a_shape:?} B={b_shape:?}"
             );
+        }
+        if a_shape.len() == 3 {
+            // MoE stacked pair: logical (E, r, in) / (E, out, r).
+            let (experts, r, inn) = (a_shape[0], a_shape[1], a_shape[2]);
+            let (eb, out, rb) = (b_shape[0], b_shape[1], b_shape[2]);
+            if experts == 0 || experts != eb || r == 0 || r != rb || inn == 0 || out == 0 {
+                anyhow::bail!("tensor '{tensor}': degenerate MoE LoRA shapes A={a_shape:?} B={b_shape:?}");
+            }
+            let alpha = if file_alpha == 0.0 { r as f32 } else { file_alpha };
+            // Per-expert slices; uniform stacks fold to one whole-stack patch.
+            // All-zero slices are dropped (they contribute exactly nothing,
+            // and our writer emits exact zeros for untouched experts).
+            let mut uniform = true;
+            let mut slices: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+            for e in 0..experts {
+                let a0 = e * r * inn;
+                let b0 = e * out * r;
+                let sa = a_data[a0..a0 + r * inn].to_vec();
+                let sb = b_data[b0..b0 + out * r].to_vec();
+                if e > 0 && (sa != slices[0].0 || sb != slices[0].1) {
+                    uniform = false;
+                }
+                slices.push((sa, sb));
+            }
+            if uniform {
+                let (sa, sb) = slices.into_iter().next().unwrap();
+                patches.push(TensorPatch::lora(&tensor, r, alpha, sa, sb));
+            } else {
+                let before = patches.len();
+                for (e, (sa, sb)) in slices.into_iter().enumerate() {
+                    if sa.iter().all(|&x| x == 0.0) && sb.iter().all(|&x| x == 0.0) {
+                        continue;
+                    }
+                    patches.push(TensorPatch::lora(&format!("{tensor}.E{e}"), r, alpha, sa, sb));
+                }
+                if patches.len() == before {
+                    anyhow::bail!("tensor '{tensor}': adapter is all zeros");
+                }
+            }
+            continue;
         }
         let (r, inn) = (a_shape[0], a_shape[1]);
         let (out, rb) = (b_shape[0], b_shape[1]);
@@ -452,17 +497,37 @@ pub fn verify(
             });
             continue;
         }
-        let (shape, base) = weights.get(&p.tensor).ok_or_else(|| {
+        // Per-expert names address slices of a stacked base tensor.
+        let (lookup, expert) = weightsmithy_core::split_expert_suffix(&p.tensor);
+        let (shape, base) = weights.get(&lookup).ok_or_else(|| {
             anyhow::anyhow!("mode '{}': tensor '{}' not in base", mode.name, p.tensor)
         })?;
         let numel = base.len();
         p.validate(numel)?;
+        // LoRA fold count (1 = dense). Needed for stacked routing and the
+        // per-expert bound check below.
+        let folds: Option<usize> = match (&p.kind, &p.lora) {
+            (weightsmithy_core::PatchKind::Lora, Some(l)) => {
+                weightsmithy_core::lora_folds(numel, l)
+            }
+            _ => None,
+        };
+        if let Some(e) = expert {
+            let f = folds.with_context(|| {
+                format!("mode '{}': per-expert patch '{}' has a ragged LoRA payload", mode.name, p.tensor)
+            })?;
+            anyhow::ensure!(
+                e < f,
+                "mode '{}': expert index {e} out of range ({f} folds in '{}')",
+                mode.name,
+                lookup
+            );
+        }
         // Materialize the dense delta (shared with load-time application):
         // direction/LoRA patches are inherently dense, so they are judged on
         // bytes + drift, never on touched fraction. Stacked MoE LoRA needs
         // the display dims to place the expert folds.
-        let stacked = matches!(p.kind, weightsmithy_core::PatchKind::Lora)
-            && p.lora.as_ref().and_then(|l| weightsmithy_core::lora_folds(numel, l)).map_or(false, |n| n > 1);
+        let stacked = matches!(folds, Some(n) if n > 1);
         let deltas: Vec<f64> = if stacked {
             weightsmithy_core::materialize_deltas_stacked(base, shape, p, &mode.name)?
         } else {
@@ -471,10 +536,25 @@ pub fn verify(
         .into_iter()
         .map(|d| d as f64)
         .collect();
+        // Per-expert stats run on the slice (whole-tensor drift would dilute
+        // one expert ~E-fold and hide blowups).
+        let (stat_numel, stat_base, stat_deltas): (usize, Vec<f32>, Vec<f64>) = match expert {
+            Some(e) => {
+                let l = p.lora.as_ref().unwrap();
+                let r = l.rank.max(1);
+                let (inn, out) = (l.a.len() / r, l.b.len() / r);
+                let f = folds.unwrap();
+                let sb = weightsmithy_core::extract_expert_slice(base, shape, inn, out, f, e)?;
+                let sd_all: Vec<f32> = deltas.iter().map(|&d| d as f32).collect();
+                let sd = weightsmithy_core::extract_expert_slice(&sd_all, shape, inn, out, f, e)?;
+                (inn * out, sb, sd.into_iter().map(|d| d as f64).collect())
+            }
+            None => (numel, base.clone(), deltas),
+        };
         let mut max_d = 0.0f32;
         let mut sum_sq_base = 0.0f64;
         let mut sum_sq_delta = 0.0f64;
-        for (b, d) in base.iter().zip(deltas.iter()) {
+        for (b, d) in stat_base.iter().zip(stat_deltas.iter()) {
             sum_sq_base += (*b as f64) * (*b as f64);
             sum_sq_delta += d * d;
             let a = d.abs() as f32;
@@ -493,10 +573,11 @@ pub fn verify(
         let (touched, frac) = match p.kind {
             weightsmithy_core::PatchKind::Sparse => {
                 let t = p.indices.len() + p.zeroed.len();
-                (t, t as f32 / numel.max(1) as f32)
+                (t, t as f32 / stat_numel.max(1) as f32)
             }
             // Inherently dense: report full coverage, exempt from the fraction budget.
-            weightsmithy_core::PatchKind::Direction | weightsmithy_core::PatchKind::Lora => (numel, 0.0),
+            // (Per-expert reports its slice.)
+            weightsmithy_core::PatchKind::Direction | weightsmithy_core::PatchKind::Lora => (stat_numel, 0.0),
         };
         let mut reasons = Vec::new();
         if matches!(p.kind, weightsmithy_core::PatchKind::Sparse)
@@ -511,14 +592,14 @@ pub fn verify(
             reasons.push(format!("norm_drift {norm_drift:.4} > budget {:.4}", budgets.max_norm_drift));
         }
         // Non-finite deltas always fail.
-        if deltas.iter().any(|d| !d.is_finite()) {
+        if stat_deltas.iter().any(|d| !d.is_finite()) {
             reasons.push("non-finite delta".to_string());
         }
         let passed = reasons.is_empty();
         all_ok &= passed;
         tensors.push(VerifyTensor {
             tensor: p.tensor.clone(),
-            numel,
+            numel: stat_numel,
             touched,
             touched_fraction: frac,
             max_abs_delta: max_d,
@@ -552,6 +633,80 @@ mod tests {
         assert_eq!(m, back);
         assert!(verify_base(&back, "sha256:abc").is_ok());
         assert!(verify_base(&back, "sha256:other").is_err());
+    }
+
+    fn gguf_adapter_map_3d(vary_second: bool) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        // Logical (E=2, r=2, in=3) / (E=2, out=4, r=2), alpha 1.0 file.
+        let a0 = vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let b0 = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let (mut a1, b1) = (a0.clone(), b0.clone());
+        if vary_second {
+            a1[0] = 9.0;
+        }
+        let mut m = HashMap::new();
+        m.insert("blk.0.ffn_down_exps.weight.lora_a".to_string(), (vec![2, 2, 3], [a0, a1].concat()));
+        m.insert("blk.0.ffn_down_exps.weight.lora_b".to_string(), (vec![2, 4, 2], [b0, b1].concat()));
+        m
+    }
+
+    #[test]
+    fn import_gguf_lora_3d_folds_uniform_splits_varying() {
+        // Uniform stack folds to one whole-stack patch (exact roundtrip shape).
+        let patches = import_gguf_lora(&gguf_adapter_map_3d(false), 1.0).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].tensor, "blk.0.ffn_down_exps.weight");
+        assert_eq!(patches[0].lora.as_ref().unwrap().rank, 2);
+        assert_eq!(patches[0].lora.as_ref().unwrap().alpha, 1.0);
+        // Varying experts become one .E patch each.
+        let patches2 = import_gguf_lora(&gguf_adapter_map_3d(true), 1.0).unwrap();
+        assert_eq!(patches2.len(), 2);
+        let names: Vec<_> = patches2.iter().map(|p| p.tensor.as_str()).collect();
+        assert!(names.contains(&"blk.0.ffn_down_exps.weight.E0"));
+        assert!(names.contains(&"blk.0.ffn_down_exps.weight.E1"));
+        // Missing file alpha means per-tensor rank.
+        let patches3 = import_gguf_lora(&gguf_adapter_map_3d(false), 0.0).unwrap();
+        assert_eq!(patches3[0].lora.as_ref().unwrap().alpha, 2.0);
+        // Mismatched expert counts fail loudly.
+        let mut bad = gguf_adapter_map_3d(false);
+        bad.insert("blk.0.ffn_down_exps.weight.lora_b".to_string(), (vec![3, 4, 2], vec![0.0; 24]));
+        assert!(import_gguf_lora(&bad, 1.0).is_err());
+    }
+
+    #[test]
+    fn verify_per_expert_reports_slice_drift() {
+        // Stacked base (F16-style [E, out, in] = [2, 4, 3]), per-expert patch
+        // on expert 1: drift is computed against the slice only.
+        let mode = ModeFile {
+            name: "e".into(),
+            base_sha256: "sha256:abc".into(),
+            format_version: 2,
+            fidelity: None,
+            patches: vec![TensorPatch::lora(
+                "blk.0.ffn_down_exps.weight.E1",
+                1,
+                1.0,
+                vec![0.1, 0.1, 0.1],
+                vec![0.1, 0.1, 0.1, 0.1],
+            )],
+        };
+        let mut w = HashMap::new();
+        w.insert("blk.0.ffn_down_exps.weight".to_string(), (vec![2, 4, 3], vec![1.0; 24]));
+        let rep = verify(&mode, "sha256:abc", &w, &VerifyBudgets::default()).unwrap();
+        assert!(rep.passed, "{:?}", rep.tensors[0].reasons);
+        // Slice-scoped reporting, not whole-tensor.
+        assert_eq!(rep.tensors[0].numel, 12);
+        assert_eq!(rep.tensors[0].touched, 12);
+        // Unknown expert index fails loudly with the stacked base present.
+        let mut bad = mode.clone();
+        bad.name = "bad".into();
+        bad.patches = vec![TensorPatch::lora(
+            "blk.0.ffn_down_exps.weight.E9",
+            1,
+            1.0,
+            vec![0.1, 0.1, 0.1],
+            vec![0.1, 0.1, 0.1],
+        )];
+        assert!(verify(&bad, "sha256:abc", &w, &VerifyBudgets::default()).is_err());
     }
 
     #[test]

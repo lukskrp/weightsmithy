@@ -331,6 +331,14 @@ impl TensorPatch {
     }
 
     pub fn validate(&self, numel: usize) -> Result<()> {
+        // Per-expert addressing is LoRA-only in F1 (slicing semantics for
+        // sparse/direction are not defined).
+        if self.kind != PatchKind::Lora && has_expert_suffix(&self.tensor) {
+            anyhow::bail!(
+                "patch for '{}': per-expert addressing is LoRA-only",
+                self.tensor
+            );
+        }
         match self.kind {
             PatchKind::Sparse => {
                 if self.indices.len() != self.deltas.len() {
@@ -399,12 +407,9 @@ impl TensorPatch {
                 }
             }
             PatchKind::Lora => {
-                if has_expert_suffix(&self.tensor) {
-                    anyhow::bail!(
-                        "patch for '{}': per-expert addressing needs F1 slicing (not yet implemented)",
-                        self.tensor
-                    );
-                }
+                // Per-expert `.E{n}` patches validate structurally here; the
+                // expert bound (idx < E) is enforced wherever slicing happens
+                // (verify, GGUF patching, writer), which all know the base.
                 if !self.indices.is_empty()
                     || !self.deltas.is_empty()
                     || !self.zeroed.is_empty()
@@ -583,15 +588,92 @@ pub fn projection_deltas(weights: &[f32], direction: &[f32], alpha: f32) -> Vec<
 
 /// True for F1 per-expert tensor names (`..._exps.weight.E{idx}`).
 /// Shared by the v2 stack logic: whole-stack patches broadcast, per-expert
-/// patches need slicing (F1) and are refused wherever slicing is missing.
+/// patches address one expert slice (LoRA-only).
 pub fn has_expert_suffix(name: &str) -> bool {
+    split_expert_suffix(name).1.is_some()
+}
+
+/// Split a possible `.E{idx}` per-expert suffix: `(base_name, Some(idx))`
+/// or `(name, None)`. The base name is the stacked tensor.
+pub fn split_expert_suffix(name: &str) -> (String, Option<usize>) {
     if let Some(dot) = name.rfind(".E") {
         let idx = &name[dot + 2..];
-        if !idx.is_empty() && idx.parse::<usize>().is_ok() {
-            return name[..dot].ends_with("_exps.weight");
+        if !idx.is_empty() {
+            if let Ok(e) = idx.parse::<usize>() {
+                if name[..dot].ends_with("_exps.weight") {
+                    return (name[..dot].to_string(), Some(e));
+                }
+            }
         }
     }
-    false
+    (name.to_string(), None)
+}
+
+/// Row-major strides over display `dims`.
+fn row_strides(dims: &[usize]) -> Vec<usize> {
+    let mut stride = vec![1usize; dims.len()];
+    for i in (0..dims.len().saturating_sub(1)).rev() {
+        stride[i] = stride[i + 1] * dims[i + 1];
+    }
+    stride
+}
+
+/// Extract one expert's slice from a stacked flat base, in (out, inn)
+/// row-major order. Layout is matched by value via [`stacked_positions`].
+pub fn extract_expert_slice(
+    base: &[f32],
+    dims: &[usize],
+    inn: usize,
+    out: usize,
+    experts: usize,
+    e: usize,
+) -> Result<Vec<f32>> {
+    anyhow::ensure!(e < experts, "expert index {e} out of range (experts={experts})");
+    let (pi, po, pe) = stacked_positions(dims, inn, out, experts)?;
+    let stride = row_strides(dims);
+    let mut slice = vec![0.0f32; inn * out];
+    for i in 0..out {
+        for j in 0..inn {
+            let mut coord = vec![0usize; dims.len()];
+            coord[pi] = j;
+            coord[po] = i;
+            coord[pe] = e;
+            let flat: usize = coord.iter().zip(stride.iter()).map(|(c, s)| c * s).sum();
+            slice[i * inn + j] = base[flat];
+        }
+    }
+    Ok(slice)
+}
+
+/// Scatter one expert's (out, inn) row-major slice into a stacked flat base.
+pub fn scatter_expert_slice(
+    full: &mut [f32],
+    dims: &[usize],
+    inn: usize,
+    out: usize,
+    experts: usize,
+    e: usize,
+    slice: &[f32],
+) -> Result<()> {
+    anyhow::ensure!(e < experts, "expert index {e} out of range (experts={experts})");
+    anyhow::ensure!(
+        slice.len() == inn * out,
+        "expert slice len {} != inn {inn} * out {out}",
+        slice.len()
+    );
+    let (pi, po, pe) = stacked_positions(dims, inn, out, experts)?;
+    let stride = row_strides(dims);
+    for i in 0..out {
+        for j in 0..inn {
+            let mut coord = vec![0usize; dims.len()];
+            coord[pi] = j;
+            coord[po] = i;
+            coord[pe] = e;
+            let flat: usize = coord.iter().zip(stride.iter()).map(|(c, s)| c * s).sum();
+            full[flat] = slice[i * inn + j];
+        }
+    }
+    Ok(())
 }
 
 /// Locate (inn-dim, out-dim, expert-dim) positions in a 3-D stacked display
@@ -819,11 +901,26 @@ pub fn materialize_deltas_stacked(
     let l = p.lora.as_ref().ok_or_else(|| {
         anyhow::anyhow!("mode '{mode_name}': lora patch '{}' has no payload", p.tensor)
     })?;
-    if has_expert_suffix(&p.tensor) {
-        anyhow::bail!(
-            "mode '{mode_name}': per-expert patch '{}' needs F1 slicing (would otherwise broadcast to all experts); use a whole-stack patch",
-            p.tensor
+    // Per-expert patch: dense slice delta for one expert, scattered into a
+    // zero full-sized delta (F1 slicing).
+    if let (_, Some(e)) = split_expert_suffix(&p.tensor) {
+        let r = l.rank;
+        anyhow::ensure!(r > 0, "lora rank must be > 0");
+        let inn = l.a.len() / r;
+        let out = l.b.len() / r;
+        anyhow::ensure!(
+            inn > 0 && out > 0 && base.len() % (inn * out) == 0,
+            "mode '{mode_name}': lora patch '{}' incompatible with numel {}",
+            p.tensor,
+            base.len()
         );
+        let experts = base.len() / (inn * out);
+        stacked_positions(dims, inn, out, experts)?;
+        anyhow::ensure!(e < experts, "mode '{mode_name}': expert index {e} out of range ({experts} experts)");
+        let slice = lora_deltas(inn * out, l)?;
+        let mut full = vec![0.0f32; base.len()];
+        scatter_expert_slice(&mut full, dims, inn, out, experts, e, &slice)?;
+        return Ok(full);
     }
     match lora_folds(base.len(), l) {
         Some(1) => lora_deltas(base.len(), l),
@@ -1299,17 +1396,33 @@ mod tests {
     }
 
     #[test]
-    fn expert_suffix_detected_and_refused() {
+    fn expert_suffix_detected_and_routed() {
         assert!(has_expert_suffix("blk.5.ffn_down_exps.weight.E17"));
         assert!(has_expert_suffix("blk.0.ffn_gate_exps.weight.E0"));
         assert!(!has_expert_suffix("blk.5.ffn_down_exps.weight"));
         assert!(!has_expert_suffix("blk.5.ffn_down.weight"));
         assert!(!has_expert_suffix("blk.5.ffn_down_exps.weight.Ex"));
         assert!(!has_expert_suffix("blk.5.ffn_gate.weight.E1"));
+        let (base, idx) = split_expert_suffix("blk.5.ffn_down_exps.weight.E17");
+        assert_eq!((base.as_str(), idx), ("blk.5.ffn_down_exps.weight", Some(17)));
+        assert_eq!(split_expert_suffix("blk.5.ffn_down.weight"), ("blk.5.ffn_down.weight".to_string(), None));
+        // .E patches validate structurally (E-bound enforced at slicing).
         let p = TensorPatch::lora("blk.5.ffn_down_exps.weight.E17", 2, 1.0, vec![0.5; 4], vec![0.5; 4]);
-        assert!(p.validate(134217728).is_err());
-        let base = vec![0.1f32; 16];
-        assert!(materialize_deltas(&base, &p, "m").is_err());
+        assert!(p.validate(134217728).is_ok());
+        // Dense materialize refuses .E (would broadcast); stacked materialize
+        // places one expert's slice. Case: in=3, out=4, rank=1, E=2,
+        // dims [3,4,2], A=[1,0,0], B=[1,0,0,0], alpha=2
+        // -> slice [[2,0,0],[0,0,0],[0,0,0],[0,0,0]] at expert 1 (flat index 1).
+        let q = TensorPatch::lora("blk.0.ffn_down_exps.weight.E1", 1, 2.0, vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0, 0.0]);
+        let zero24 = vec![0.0f32; 24];
+        assert!(materialize_deltas(&zero24, &q, "m").is_err());
+        let d = materialize_deltas_stacked(&zero24, &[3, 4, 2], &q, "m").unwrap();
+        let mut expect = vec![0.0f32; 24];
+        expect[1] = 2.0;
+        assert_eq!(d, expect);
+        // Out-of-range expert index fails loudly.
+        let bad = TensorPatch::lora("blk.0.ffn_down_exps.weight.E9", 1, 2.0, vec![1.0, 0.0, 0.0], vec![1.0, 0.0, 0.0, 0.0]);
+        assert!(materialize_deltas_stacked(&zero24, &[3, 4, 2], &bad, "m").is_err());
     }
 
     #[test]

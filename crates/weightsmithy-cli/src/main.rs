@@ -604,6 +604,11 @@ fn main() -> Result<()> {
                 }
                 m
             };
+            // Base tensor names upfront: both branches may need to remap the
+            // adapter's naming to the base's (HF <-> GGUF, incl. MoE experts).
+            let bw_probe = open_any(&base)?;
+            let bnames: std::collections::HashSet<String> =
+                bw_probe.list_tensors().into_iter().map(|t| t.name).collect();
             // GGUF adapters carry file alpha + arch in-band; PEFT needs
             // --alpha/--adapter-config. An explicit --alpha always wins.
             let mut patches = if aext == "gguf" {
@@ -622,10 +627,9 @@ fn main() -> Result<()> {
                     (None, None) => 0.0, // absent: import maps it to per-tensor rank
                 };
                 let mut patches = weightsmithy_modes::import_gguf_lora(&amap, file_alpha)?;
-                // Remap GGUF names to the base's naming (HF for safetensors).
-                let bw_probe = open_any(&base)?;
-                let bnames: std::collections::HashSet<String> =
-                    bw_probe.list_tensors().into_iter().map(|t| t.name).collect();
+                // Remap GGUF names to the base's naming (HF for safetensors;
+                // stacked names pass through for GGUF; per-expert .E names
+                // address a stacked GGUF base tensor directly, E-bound checked).
                 for p in &mut patches {
                     if bnames.contains(&p.tensor) {
                         continue;
@@ -635,6 +639,10 @@ fn main() -> Result<()> {
                             p.tensor = hf;
                             continue;
                         }
+                    }
+                    let (lookup, has_expert) = weightsmithy_core::split_expert_suffix(&p.tensor);
+                    if has_expert.is_some() && bnames.contains(&lookup) {
+                        continue;
                     }
                     anyhow::bail!(
                         "adapter tensor '{}' matches nothing in base {} (tried GGUF + HF names)",
@@ -675,13 +683,40 @@ fn main() -> Result<()> {
                     }
                     (None, None) => anyhow::bail!("need --alpha or --adapter-config with lora_alpha"),
                 };
-                weightsmithy_modes::import_lora(&amap, alpha)?
+                let mut patches = weightsmithy_modes::import_lora(&amap, alpha)?;
+                // Remap HF names to the base's naming (GGUF stacked/.E for
+                // GGUF bases, incl. MoE per-expert tensors).
+                for p in &mut patches {
+                    if bnames.contains(&p.tensor) {
+                        continue;
+                    }
+                    let gguf = weightsmithy_modes::gguf_adapter_name(&p.tensor);
+                    if bnames.contains(&gguf) {
+                        p.tensor = gguf;
+                        continue;
+                    }
+                    // Per-expert HF tensors become stacked `.E` names for a
+                    // GGUF base (the base carries the stack, never slices).
+                    let (lookup, has_expert) = weightsmithy_core::split_expert_suffix(&gguf);
+                    if has_expert.is_some() && bnames.contains(&lookup) {
+                        p.tensor = gguf;
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "adapter tensor '{}' matches nothing in base {} (tried HF + GGUF names)",
+                        p.tensor,
+                        base.display()
+                    );
+                }
+                patches
             };
             let bw = open_any(&base)?;
             let bmap = load_base_map(bw.as_ref())?;
             // Validate every patch against the base it will apply to.
             // Router edits are refused (policy): routing is a different
-            // intervention class from editing experts.
+            // intervention class from editing experts. Per-expert patches
+            // look up their stacked base tensor, with the expert index bound
+            // checked against its fold count.
             for p in &patches {
                 if weightsmithy_modes::is_router_tensor(&p.tensor) {
                     anyhow::bail!(
@@ -689,10 +724,24 @@ fn main() -> Result<()> {
                         p.tensor
                     );
                 }
-                let (_, bdata) = bmap.get(&p.tensor).with_context(|| {
+                let (lookup, expert) = weightsmithy_core::split_expert_suffix(&p.tensor);
+                let (_, bdata) = bmap.get(&lookup).with_context(|| {
                     format!("adapter targets '{}', not in base {}", p.tensor, base.display())
                 })?;
                 p.validate(bdata.len())?;
+                if let Some(e) = expert {
+                    let l = p.lora.as_ref().with_context(|| {
+                        format!("adapter targets '{}': missing LoRA payload", p.tensor)
+                    })?;
+                    let folds = weightsmithy_core::lora_folds(bdata.len(), l).with_context(|| {
+                        format!("adapter targets '{}': ragged LoRA payload", p.tensor)
+                    })?;
+                    anyhow::ensure!(
+                        e < folds,
+                        "adapter targets '{}': expert index {e} out of range ({folds} experts)",
+                        p.tensor
+                    );
+                }
             }
             let mut mode = weightsmithy_core::ModeFile::new(&name, &bw.base_id());
             mode.patches = std::mem::take(&mut patches);

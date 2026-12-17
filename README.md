@@ -297,6 +297,15 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 40 --modes data/olmoe-exp-proof-full.json            # A: adapter path
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 40 --modes data/olmoe-exp-proof-full.json,data/olmoe-exp-proof-tiny.json  # B: byte path, same edit
 ./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Photosynthesis in one sentence:" --max-tokens 40 --modes data/olmoe-exp-proof-half.json,data/olmoe-exp-proof-tiny.json  # C: byte path, half strength
+# F1 (per-expert .E addressing): expert 37 was found by a routed-expert scan (alpha 32 flips it at
+# token 11; E17 never routes on this prompt). Fixtures use the alpha 16/8 pair; full needs an
+# explicit slice-drift budget because one expert's delta is concentrated in 1/64 of the stack.
+# A/B are byte-identical; C (half) matches base on this prompt — sensitive by construction.
+./target/debug/weightsmithy verify data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf data/olmoe-exp37-full.json --max-norm-drift 1.0
+./target/debug/weightsmithy verify data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf data/olmoe-exp37-half.json
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Write a haiku about the sea:" --max-tokens 40 --modes data/olmoe-exp37-full.json            # A: adapter path (.E37)
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Write a haiku about the sea:" --max-tokens 40 --modes data/olmoe-exp37-full.json,data/olmoe-exp-proof-tiny.json  # B: byte path, same edit
+./target/debug/weightsmithy generate-real --backend llama --model data/pretrained/olmoe-1b-7b/OLMoE-1B-7B-0924-Instruct-f16.gguf --prompt "Write a haiku about the sea:" --max-tokens 40 --modes data/olmoe-exp37-half.json,data/olmoe-exp-proof-tiny.json  # C: byte path, half strength
 ```
 
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)

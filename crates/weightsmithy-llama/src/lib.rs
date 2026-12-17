@@ -65,11 +65,25 @@ pub fn patch_gguf_bytes(
     let mut patched = bytes;
     let mut report = Vec::new();
     for p in patches {
-        let info = content.tensor_infos.get(&p.tensor).with_context(|| {
+        // Per-expert names address slices of a stacked base tensor.
+        let (lookup, expert) = weightsmithy_core::split_expert_suffix(&p.tensor);
+        let info = content.tensor_infos.get(&lookup).with_context(|| {
             format!("tensor '{}' not in {}", p.tensor, model.display())
         })?;
         let numel = info.shape.elem_count();
         p.validate(numel)?;
+        if let Some(e) = expert {
+            // E-bound needs the payload folds; validate() already ensured a
+            // sane payload, so this only fails on ragged internals.
+            let folds = p.lora.as_ref().and_then(|l| weightsmithy_core::lora_folds(numel, l));
+            match folds {
+                Some(f) if e < f => {}
+                _ => anyhow::bail!(
+                    "tensor '{}': expert index {e} out of range",
+                    p.tensor
+                ),
+            }
+        }
         let base = content.tensor_data_offset as usize + info.offset as usize;
         // Materialize dense generators to sparse form first (dequantized base).
         // Works for any dtype candle can dequantize; requant happens below.
@@ -77,7 +91,7 @@ pub fn patch_gguf_bytes(
         let p = match p.kind {
             weightsmithy_core::PatchKind::Sparse => p,
             weightsmithy_core::PatchKind::Direction | weightsmithy_core::PatchKind::Lora => {
-                let base_f32 = dequant_tensor(&content, &patched, &p.tensor)?;
+                let base_f32 = dequant_tensor(&content, &patched, &lookup)?;
                 let dims = info.shape.dims();
                 let stacked = matches!(p.kind, weightsmithy_core::PatchKind::Lora)
                     && p.lora.as_ref().and_then(|l| weightsmithy_core::lora_folds(base_f32.len(), l)).map_or(false, |n| n > 1);
@@ -94,7 +108,7 @@ pub fn patch_gguf_bytes(
                         deltas.push(d);
                     }
                 }
-                owned = TensorPatch::sparse(&p.tensor, indices, deltas, Vec::new());
+                owned = TensorPatch::sparse(&lookup, indices, deltas, Vec::new());
                 &owned
             }
         };
@@ -211,9 +225,10 @@ pub fn gguf_arch(model: &Path) -> Result<String> {
 }
 
 /// Display dims for stacked MoE tensors (`*_exps.weight`) in a GGUF base:
-/// name -> dims (candle display order, e.g. `[1024, 2048, 64]`).
-/// Only stacked names in `targets` are looked up; anything else is ignored.
-/// Used by the adapter writer to size 3-D expert tensors (expert dim last).
+/// name -> display dims (candle order, e.g. `[1024, 2048, 64]`).
+/// Targets may use HF naming or carry an F1 `.E{n}` suffix; both are
+/// normalized to the stacked GGUF name before lookup. Only stacked tensors
+/// are returned; anything else is ignored.
 pub fn stacked_exps_dims(
     base: &Path,
     targets: &[&str],
@@ -224,13 +239,15 @@ pub fn stacked_exps_dims(
         .with_context(|| format!("parsing GGUF {}", base.display()))?;
     let mut out = std::collections::HashMap::new();
     for t in targets {
-        if !t.ends_with("_exps.weight") {
+        let g = gguf_adapter_name(t);
+        let (stack, _) = weightsmithy_core::split_expert_suffix(&g);
+        if !stack.ends_with("_exps.weight") {
             continue;
         }
-        let info = content.tensor_infos.get(*t).with_context(|| {
-            format!("stacked tensor '{t}' not in {}", base.display())
+        let info = content.tensor_infos.get(&stack).with_context(|| {
+            format!("stacked tensor '{stack}' not in {}", base.display())
         })?;
-        out.insert(t.to_string(), info.shape.dims().to_vec());
+        out.insert(stack, info.shape.dims().to_vec());
     }
     Ok(out)
 }
@@ -286,7 +303,9 @@ pub struct AdapterTensor {
 /// llama.cpp applies them per selected expert via `mul_mat_id`, which indexes
 /// the expert dim — a 2-D pair segfaults there. `expert_dims` maps stacked
 /// base name -> display dims (read them with [`stacked_exps_dims`]); dense
-/// tensors ignore it. Per-expert `.E{n}` patches are refused (F1 slicing).
+/// tensors ignore it. Per-expert `.E{n}` patches group into the same 3-D file
+/// (missing experts read as zero delta; uniform rank per stack; mixing shared
+/// + per-expert on one stack is refused as ambiguous).
 /// The inverse is `weightsmithy_modes::import_gguf_lora` (file alpha becomes
 /// the patch alpha), which roundtrips this layout with identical math.
 pub fn write_lora_adapter(
@@ -305,6 +324,18 @@ pub fn write_lora_adapter(
     // Owned storage so the &[(&str, &QTensor)] borrows live through write().
     let mut owned: Vec<(String, QTensor)> = Vec::new();
     let mut report = Vec::new();
+    // Validate + partition: dense tensors emit 2-D pairs; stacked MoE tensors
+    // group into one 3-D entry (shared pair tiled, or per-expert slices).
+    struct WEntry<'a> {
+        l: &'a weightsmithy_core::LoraData,
+        base: String,
+        /// Stacked tensor this patch belongs to (`.E{n}` stripped).
+        stack: String,
+        inn: usize,
+        outn: usize,
+        expert: Option<usize>,
+    }
+    let mut entries = Vec::new();
     for p in patches {
         let l = p.lora.as_ref().ok_or_else(|| {
             anyhow::anyhow!("adapter writer: tensor '{}' has no LoRA payload", p.tensor)
@@ -318,74 +349,151 @@ pub fn write_lora_adapter(
             anyhow::bail!("adapter writer: tensor '{}' has ragged LoRA factors", p.tensor);
         }
         let base = gguf_adapter_name(&p.tensor);
-        if weightsmithy_core::has_expert_suffix(&base) {
-            anyhow::bail!(
-                "adapter writer: per-expert patch '{}' needs F1 slicing (not yet implemented)",
-                p.tensor
-            );
+        let (stack, expert) = weightsmithy_core::split_expert_suffix(&base);
+        entries.push(WEntry { l, base, stack, inn, outn, expert });
+    }
+    // Expert count + layout per stacked base, from the base file (matched by
+    // value — converters emit different dim orders, so no position is assumed).
+    let mut stack_e: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    {
+        let mut bases: Vec<&str> = vec![];
+        for e in &entries {
+            if e.stack.ends_with("_exps.weight") && !bases.contains(&e.stack.as_str()) {
+                bases.push(e.stack.as_str());
+            }
         }
-        // Fold alpha into B so file alpha 1.0 reproduces the v2 delta exactly
-        // (llama.cpp divides by rank itself at apply time).
-        let b_scaled: Vec<f32> = l.b.iter().map(|x| x * l.alpha).collect();
-        // Stacked MoE tensors go out 3-D (logical (E,r,in)/(E,out,r), shared
-        // pair tiled): the MoE apply path indexes the expert dim per selected
-        // expert, and a 2-D pair segfaults there.
-        let stacked_e = if base.ends_with("_exps.weight") {
-            let dims = expert_dims.get(base.as_str()).with_context(|| {
+        for base in bases {
+            let dims = expert_dims.get(base).with_context(|| {
                 format!("adapter writer: stacked tensor '{base}' needs display dims (read them from the base with stacked_exps_dims)")
             })?;
-            // Order-independent: converters emit different dim orders, so match
-            // by value — the dims must be exactly {inn, out, E} in some order.
+            let first = entries.iter().find(|e| e.stack == base).unwrap();
             let numel: usize = dims.iter().product();
             anyhow::ensure!(
-                dims.len() == 3 && inn * outn != 0 && numel % (inn * outn) == 0,
-                "adapter writer: stacked tensor '{base}' dims {dims:?} incompatible with LoRA (in={inn}, out={outn})"
+                dims.len() == 3 && first.inn * first.outn != 0 && numel % (first.inn * first.outn) == 0,
+                "adapter writer: stacked tensor '{base}' dims {dims:?} incompatible with LoRA (in={}, out={})",
+                first.inn,
+                first.outn
             );
-            let e = numel / (inn * outn);
-            anyhow::ensure!(e >= 1, "adapter writer: stacked tensor '{base}' has no experts");
+            let ee = numel / (first.inn * first.outn);
+            anyhow::ensure!(ee >= 1, "adapter writer: stacked tensor '{base}' has no experts");
             let mut have = dims.clone();
             have.sort_unstable();
-            let mut want = vec![inn, outn, e];
+            let mut want = vec![first.inn, first.outn, ee];
             want.sort_unstable();
             anyhow::ensure!(
                 have == want,
-                "adapter writer: stacked tensor '{base}' dims {dims:?} are not a permutation of (in={inn}, out={outn}, experts={e})"
+                "adapter writer: stacked tensor '{base}' dims {dims:?} are not a permutation of (in={}, out={}, experts={ee})",
+                first.inn,
+                first.outn
             );
-            // E == 1 is just dense: fall through to 2-D emission (a 3-D file
-            // with ne[2] == 1 would hit the same indexed-apply crash as 2-D).
-            if e == 1 {
-                None
+            stack_e.insert(base.to_string(), ee);
+        }
+    }
+    // Uniform rank and shapes per stacked tensor (one r per file tensor).
+    // Mixed shared + per-expert patches on one stack are refused (ambiguous).
+    for (base, ee) in &stack_e {
+        let group: Vec<&WEntry> = entries.iter().filter(|e| &e.stack == base).collect();
+        let r0 = group[0].l.rank;
+        let mut has_shared = false;
+        let mut has_per = false;
+        for g in &group {
+            anyhow::ensure!(
+                g.l.rank == r0 && g.inn == group[0].inn && g.outn == group[0].outn,
+                "adapter writer: stacked tensor '{base}' needs uniform rank and shapes (mixed ranks/shapes unsupported)"
+            );
+            if g.expert.is_some() {
+                has_per = true;
             } else {
-                Some(e)
+                has_shared = true;
             }
-        } else {
-            None
-        };
-        let (a_flat, a_shape, b_flat, b_shape) = match stacked_e {
-            Some(e) => {
-                let mut af = Vec::with_capacity(e * l.rank * inn);
-                for _ in 0..e {
-                    af.extend_from_slice(&l.a);
-                }
-                let mut bf = Vec::with_capacity(e * outn * l.rank);
-                for _ in 0..e {
-                    bf.extend_from_slice(&b_scaled);
-                }
-                (af, vec![e, l.rank, inn], bf, vec![e, outn, l.rank])
+        }
+        anyhow::ensure!(
+            !(has_shared && has_per),
+            "adapter writer: stacked tensor '{base}' has both a shared patch and per-expert patches (specify one or the other)"
+        );
+        let _ = ee;
+    }
+    let mut emitted_stacks = std::collections::HashSet::new();
+    for en in &entries {
+        if en.stack.ends_with("_exps.weight") && emitted_stacks.contains(&en.stack) {
+            continue;
+        }
+        // Fold alpha into B so file alpha 1.0 reproduces the v2 delta exactly
+        // (llama.cpp divides by rank itself at apply time). Per-expert
+        // patches fold their own alpha into their own slice.
+        if en.stack.ends_with("_exps.weight") {
+            emitted_stacks.insert(en.stack.clone());
+            let ee = stack_e[&en.stack];
+            // E == 1 is just dense: 2-D emission (a 3-D file with ne[2] == 1
+            // would hit the same indexed-apply crash as 2-D).
+            let group: Vec<&WEntry> = entries.iter().filter(|e| e.stack == en.stack).collect();
+            let r0 = group[0].l.rank;
+            let inn0 = group[0].inn;
+            let outn0 = group[0].outn;
+            if ee == 1 {
+                let only = group[0];
+                let b_scaled: Vec<f32> = only.l.b.iter().map(|x| x * only.l.alpha).collect();
+                let a_t = Tensor::from_vec(only.l.a.clone(), (r0, inn0), &dev)
+                    .with_context(|| format!("adapter writer: A for '{}'", en.stack))?;
+                let b_t = Tensor::from_vec(b_scaled, (outn0, r0), &dev)
+                    .with_context(|| format!("adapter writer: B for '{}'", en.stack))?;
+                let qa = QTensor::quantize(&a_t, GgmlDType::F32)
+                    .with_context(|| format!("adapter writer: quantizing A for '{}'", en.stack))?;
+                let qb = QTensor::quantize(&b_t, GgmlDType::F32)
+                    .with_context(|| format!("adapter writer: quantizing B for '{}'", en.stack))?;
+                owned.push((format!("{}.lora_a", en.stack), qa));
+                owned.push((format!("{}.lora_b", en.stack), qb));
+                report.push(AdapterTensor { base: en.stack.clone(), rank: r0 });
+                continue;
             }
-            None => (l.a.clone(), vec![l.rank, inn], b_scaled.clone(), vec![outn, l.rank]),
-        };
-        let a_t = Tensor::from_vec(a_flat, a_shape, &dev)
-            .with_context(|| format!("adapter writer: A for '{base}'"))?;
-        let b_t = Tensor::from_vec(b_flat, b_shape, &dev)
-            .with_context(|| format!("adapter writer: B for '{base}'"))?;
+            // 3-D emission: logical (E,r,in)/(E,out,r); missing experts read
+            // as zero delta (no patch = no change).
+            let mut a3 = vec![0.0f32; ee * r0 * inn0];
+            let mut b3 = vec![0.0f32; ee * outn0 * r0];
+            for g in &group {
+                let idxs: Vec<usize> = match g.expert {
+                    Some(ex) => {
+                        anyhow::ensure!(
+                            ex < ee,
+                            "adapter writer: expert index {ex} out of range ({ee} experts in '{}')",
+                            g.base
+                        );
+                        vec![ex]
+                    }
+                    None => (0..ee).collect(),
+                };
+                let bs: Vec<f32> = g.l.b.iter().map(|x| x * g.l.alpha).collect();
+                for ex in idxs {
+                    a3[ex * r0 * inn0..(ex + 1) * r0 * inn0].copy_from_slice(&g.l.a);
+                    b3[ex * outn0 * r0..(ex + 1) * outn0 * r0].copy_from_slice(&bs);
+                }
+            }
+            let a_t = Tensor::from_vec(a3, (ee, r0, inn0), &dev)
+                .with_context(|| format!("adapter writer: A for '{}'", en.stack))?;
+            let b_t = Tensor::from_vec(b3, (ee, outn0, r0), &dev)
+                .with_context(|| format!("adapter writer: B for '{}'", en.stack))?;
+            let qa = QTensor::quantize(&a_t, GgmlDType::F32)
+                .with_context(|| format!("adapter writer: quantizing A for '{}'", en.stack))?;
+            let qb = QTensor::quantize(&b_t, GgmlDType::F32)
+                .with_context(|| format!("adapter writer: quantizing B for '{}'", en.stack))?;
+            owned.push((format!("{}.lora_a", en.stack), qa));
+            owned.push((format!("{}.lora_b", en.stack), qb));
+            report.push(AdapterTensor { base: en.stack.clone(), rank: r0 });
+            continue;
+        }
+        // Dense 2-D emission.
+        let b_scaled: Vec<f32> = en.l.b.iter().map(|x| x * en.l.alpha).collect();
+        let a_t = Tensor::from_vec(en.l.a.clone(), (en.l.rank, en.inn), &dev)
+            .with_context(|| format!("adapter writer: A for '{}'", en.base))?;
+        let b_t = Tensor::from_vec(b_scaled, (en.outn, en.l.rank), &dev)
+            .with_context(|| format!("adapter writer: B for '{}'", en.base))?;
         let qa = QTensor::quantize(&a_t, GgmlDType::F32)
-            .with_context(|| format!("adapter writer: quantizing A for '{base}'"))?;
+            .with_context(|| format!("adapter writer: quantizing A for '{}'", en.base))?;
         let qb = QTensor::quantize(&b_t, GgmlDType::F32)
-            .with_context(|| format!("adapter writer: quantizing B for '{base}'"))?;
-        owned.push((format!("{base}.lora_a"), qa));
-        owned.push((format!("{base}.lora_b"), qb));
-        report.push(AdapterTensor { base, rank: l.rank });
+            .with_context(|| format!("adapter writer: quantizing B for '{}'", en.base))?;
+        owned.push((format!("{}.lora_a", en.base), qa));
+        owned.push((format!("{}.lora_b", en.base), qb));
+        report.push(AdapterTensor { base: en.base.clone(), rank: en.l.rank });
     }
     // gguf_file::write borrows (&str, &QTensor) pairs straight from `owned`.
     let refs: Vec<(&str, &QTensor)> = owned.iter().map(|(n, t)| (n.as_str(), t)).collect();
@@ -1103,7 +1211,7 @@ mod tests {
 
     #[test]
     fn adapter_export_import_roundtrips_math() {
-        use weightsmithy_core::{ModeFile, TensorPatch};
+        use weightsmithy_core::TensorPatch;
         // Rank-2 patch with a non-trivial alpha: the exact case the old
         // (alpha/rank)-folding got wrong.
         let a = vec![0.5, -0.25, 0.125, 0.75, -0.5, 0.25];
@@ -1177,7 +1285,7 @@ mod tests {
         let qb = read_named(&out, "blk.0.ffn_down_exps.weight.lora_b");
         assert_eq!(qa, [a.clone(), a.clone()].concat());
         let be: Vec<f32> = b.iter().map(|x| 4.0 * x).collect();
-        assert_eq!(qb, [be.clone(), be].concat());
+        assert_eq!(qb, [be.clone(), be.clone()].concat());
         // Missing counts entry fails loud, not silent 2-D.
         let out2 = dir.join("adap-stack-nocount.gguf");
         assert!(write_lora_adapter(&[&p], "olmoe", &std::collections::HashMap::new(), &out2).is_err());
@@ -1186,10 +1294,28 @@ mod tests {
         bad.insert("blk.0.ffn_down_exps.weight".to_string(), vec![6usize, 4, 2]);
         let out3 = dir.join("adap-stack-bad.gguf");
         assert!(write_lora_adapter(&[&p], "olmoe", &bad, &out3).is_err());
-        // Per-expert patches wait for F1 slicing.
-        let pe = TensorPatch::lora("blk.0.ffn_down_exps.weight.E3", 2, 4.0, a, b);
+        // Per-expert patches group into the same 3-D file: expert 1 set,
+        // expert 0 stays zero.
+        let pe = TensorPatch::lora("blk.0.ffn_down_exps.weight.E1", 2, 4.0, a.clone(), b.clone());
         let out4 = dir.join("adap-stack-e.gguf");
-        assert!(write_lora_adapter(&[&pe], "olmoe", &counts, &out4).is_err());
+        let rep4 = write_lora_adapter(&[&pe], "olmoe", &counts, &out4).unwrap();
+        assert_eq!(rep4.len(), 1);
+        assert_eq!(rep4[0].base, "blk.0.ffn_down_exps.weight");
+        let qa4 = read_named(&out4, "blk.0.ffn_down_exps.weight.lora_a");
+        let qb4 = read_named(&out4, "blk.0.ffn_down_exps.weight.lora_b");
+        assert_eq!(qa4, [vec![0.0; 6], a.clone()].concat());
+        assert_eq!(qb4, [vec![0.0; 8], be.clone()].concat());
+        // Mixed shared + per-expert on one stack is refused (ambiguous).
+        let out5 = dir.join("adap-stack-mixed.gguf");
+        assert!(write_lora_adapter(&[&p, &pe], "olmoe", &counts, &out5).is_err());
+        // Non-uniform rank per stack is refused.
+        let pr1 = TensorPatch::lora("blk.0.ffn_down_exps.weight.E0", 1, 4.0, vec![1.0; 3], vec![1.0; 4]);
+        let out6 = dir.join("adap-stack-rank.gguf");
+        assert!(write_lora_adapter(&[&pe, &pr1], "olmoe", &counts, &out6).is_err());
+        // Out-of-range expert index fails loudly.
+        let pe9 = TensorPatch::lora("blk.0.ffn_down_exps.weight.E9", 2, 4.0, a, b);
+        let out7 = dir.join("adap-stack-e9.gguf");
+        assert!(write_lora_adapter(&[&pe9], "olmoe", &counts, &out7).is_err());
     }
 
     #[test]

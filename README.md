@@ -333,6 +333,31 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 ./target/debug/weightsmithy diff-recipe --base data/pretrained/smollm2-135M-instruct/model.safetensors --tuned /tmp/smol-squad-tuned-f32.safetensors --name squad-recovered --max-rel-err 0.001 --noise-mult 0 /tmp/squad-recovered.json
 ```
 
+## Python shim (`python/`)
+
+Thin wrapper over the CLI binary (train elsewhere, patch here):
+
+```sh
+pip install ./python
+python -m unittest discover -s python/tests   # 3 tests (verify + exact diff-recipe)
+```
+
+```python
+import weightsmithy as ws
+ws.import_lora(adapter="adapter_model.safetensors", adapter_config="adapter_config.json",
+               base="model.safetensors", name="squad-lora", out="squad-lora.json")
+report = ws.verify("model.safetensors", "squad-lora.json")   # dict report
+out = ws.generate_real("model.safetensors", "Question: ... Answer:",
+                       config="config.json", tokenizer="tokenizer.json",
+                       modes=["squad-lora.json"])
+recipe = ws.diff_recipe("model.safetensors", "tuned.safetensors",
+                        "my-recipe", "recipe.json", max_rel_err=0.001, noise_mult=0)
+```
+
+Binary discovery: `$WEIGHTSMITHY_BIN`, bundled `weightsmithy/_bin/`, `PATH`, then
+repo `target/debug|release` builds. Worked example: `python/examples/peft_to_mode.py`
+(and the matching `.ipynb`).
+
 ## Reproduce the GGUF path (milestone 1.4, parity with safetensors)
 
 ```sh

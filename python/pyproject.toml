@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weightsmithy"
+version = "0.1.0"
+description = "WeightSmithy: represent finetunes as small, auditable modes over a frozen base"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "WeightSmithy contributors" }]
+keywords = ["llm", "lora", "peft", "gguf", "safetensors", "finetune"]
+dependencies = []
+
+[project.scripts]
+weightsmithy = "weightsmithy._core:console_main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["weightsmithy*"]

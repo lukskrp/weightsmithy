@@ -271,7 +271,8 @@ Build with `cargo build -p weightsmithy-cli --features llama` (compiles llama.cp
 GPU offload (optional): build with `--features llama-cuda` instead (needs the CUDA
 toolkit on PATH / `$CUDA_PATH`; compiles ggml-cuda, several minutes first time), then
 pass `--n-gpu-layers N` (0 = CPU; a large N offloads every layer that fits VRAM) to
-`generate-real`, `llama-switch`, or `fidelity --backend llama`:
+`generate-real`, `llama-switch`, or `fidelity --backend llama`. Prebuilt alternatives:
+the `+llama.cuda` Python wheel (bundled CUDA runtime, see `python/README.md`).
 
 ```sh
 # same Q8_0 GGUF, greedy both backends — first 10 tokens identical, then natural kernel drift

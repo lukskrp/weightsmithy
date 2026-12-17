@@ -10,11 +10,20 @@ deploy the result as a WeightSmithy mode.
 pip install ./python          # from the repo root; installs the `weightsmithy` console script
 ```
 
-Wheels bundle the Rust binary (`weightsmithy/_bin/`): the default flavor is
-core-only (2.9 MB); `+llama` adds the llama.cpp backend (4.8 MB);
-`+llama.cuda` additionally offloads to NVIDIA GPUs and bundles the CUDA
-runtime libraries (cublas/cudart, ~200 MB compressed — no toolkit install
-needed, just a recent NVIDIA driver):
+Wheels bundle the Rust binary (`weightsmithy/_bin/`):
+
+| Flavor | Version suffix | Size (win_amd64, cp311) | GPU | Notes |
+|---|---|---|---|---|
+| core | `0.1.0` | 2.9 MB | — | candle backend only |
+| llama | `0.1.0+llama` | 4.8 MB | — | + llama.cpp (CPU) |
+| cuda | `0.1.0+llama.cuda` | 438 MB | NVIDIA | + CUDA runtime bundled (cublas/cudart); Windows/Linux only |
+
+The cuda flavor offloads to NVIDIA GPUs (`--n-gpu-layers`) and bundles the
+CUDA runtime libraries — no toolkit install needed, just a recent NVIDIA
+driver (≥ 550 recommended; the bundled runtime is CUDA 13.x on Windows
+builds, 12.x on Linux CI builds — any newer driver works). Local proof
+builds used a single architecture (`sm_86`); CI wheels target
+`80;86;89;90` and may differ slightly in size:
 
 ```sh
 pip install dist/weightsmithy-0.1.0-cp311-cp311-win_amd64.whl            # core

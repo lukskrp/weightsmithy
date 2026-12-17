@@ -10,13 +10,22 @@ deploy the result as a WeightSmithy mode.
 pip install ./python          # from the repo root; installs the `weightsmithy` console script
 ```
 
-The Python package does not bundle the Rust binary (yet). Point the shim at
-one with `$WEIGHTSMITHY_BIN`, put `weightsmithy` on `PATH`, or drop a binary
-at `weightsmithy/_bin/weightsmithy(.exe)` inside the package. In a repo
-checkout, `target/debug` / `target/release` builds are found automatically.
+Wheels bundle the Rust binary (`weightsmithy/_bin/`): the default flavor is
+core-only (2.9 MB); the `+llama` flavor adds the llama.cpp backend (4.8 MB,
+needs `--backend llama` support at runtime):
 
-The llama.cpp backend additionally needs a featured build
-(`cargo build -p weightsmithy-cli --features llama`).
+```sh
+pip install dist/weightsmithy-0.1.0-cp311-cp311-win_amd64.whl            # core
+pip install dist/weightsmithy-0.1.0+llama-cp311-cp311-win_amd64.whl      # +llama
+python python/scripts/build_wheel.py [--llama]   # rebuild either flavor
+```
+
+Without a wheel, point the shim at a binary with `$WEIGHTSMITHY_BIN`, put
+`weightsmithy` on `PATH`, or drop one at `weightsmithy/_bin/weightsmithy(.exe)`.
+In a repo checkout, `target/debug` / `target/release` builds are found
+automatically. The llama.cpp backend needs a featured build
+(`cargo build -p weightsmithy-cli --features llama`, or
+`--features llama-cuda` for GPU offload).
 
 ## Quickstart
 

@@ -7,21 +7,44 @@ on:
 
 jobs:
   wheel:
-    name: wheel (${{ matrix.os }})
+    name: wheel (${{ matrix.os }}, ${{ matrix.flavor }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
+        flavor: [core, llama]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install C++ toolchain (llama flavor only)
+        if: matrix.flavor == 'llama'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            choco install -y llvm cmake
+            echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+            echo "CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev
+            echo "LIBCLANG_PATH=$(dirname $(find /usr/lib/llvm-* -name libclang.so | head -1))" >> "$GITHUB_ENV"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install llvm cmake
+            echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          fi
       - name: Build wheel with bundled CLI binary
-        run: python python/scripts/build_wheel.py
+        shell: bash
+        run: |
+          if [ "${{ matrix.flavor }}" = "llama" ]; then
+            python python/scripts/build_wheel.py --llama
+          else
+            python python/scripts/build_wheel.py
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-${{ matrix.os }}-${{ matrix.flavor }}
           path: python/dist/*.whl

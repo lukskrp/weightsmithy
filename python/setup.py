@@ -1,3 +1,5 @@
+import os
+
 from setuptools import find_packages, setup
 
 try:
@@ -21,8 +23,18 @@ class bdist_wheel(_BW):
 # The wheel bundles the Rust CLI binary under weightsmithy/_bin/, so it is
 # platform-specific even though the Python code is pure. Build via
 # python/scripts/build_wheel.py (compiles + copies the binary first).
+# The llama flavor carries a +llama local version so core/llama wheels for
+# the same platform+python never collide. Version is dynamic (pyproject):
+# env override wins, then the llama flavor suffix, then the base version.
+if os.environ.get("WEIGHTSMITHY_VERSION"):
+    VERSION = os.environ["WEIGHTSMITHY_VERSION"]
+elif os.environ.get("WEIGHTSMITHY_LLAMA_WHEEL") == "1":
+    VERSION = "0.1.0+llama"
+else:
+    VERSION = "0.1.0"
 setup(
     packages=find_packages(),
     package_data={"weightsmithy": ["_bin/*"]},
     cmdclass={"bdist_wheel": bdist_wheel},
+    version=VERSION,
 )

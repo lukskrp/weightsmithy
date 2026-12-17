@@ -25,6 +25,16 @@ def main() -> int:
     llama = "--llama" in sys.argv[1:] or os.environ.get("WEIGHTSMITHY_LLAMA") == "1"
     env = dict(os.environ)
     env.setdefault("CARGO_INCREMENTAL", "0")
+    if llama:
+        # Toolchain defaults for the llama.cpp (C++) build; harmless if the
+        # vars are already set by the caller/CI.
+        env["WEIGHTSMITHY_LLAMA_WHEEL"] = "1"
+        if os.name == "nt":
+            llvm_bin = r"C:\Program Files\LLVM\bin"
+            if os.path.isdir(llvm_bin):
+                env.setdefault("LIBCLANG_PATH", llvm_bin)
+            env.setdefault("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded")
+            env.setdefault("RUSTFLAGS", "-C target-feature=+crt-static")
     cmd = ["cargo", "build", "--release", "-p", "weightsmithy-cli"]
     if llama:
         cmd += ["--features", "llama"]
@@ -39,7 +49,7 @@ def main() -> int:
     dist.mkdir(exist_ok=True)
     wheel_cmd = [sys.executable, "-m", "pip", "wheel", str(PYDIR), "-w", str(dist), "--no-deps"]
     print("+", " ".join(wheel_cmd), flush=True)
-    subprocess.run(wheel_cmd, cwd=ROOT, check=True)
+    subprocess.run(wheel_cmd, cwd=ROOT, env=env, check=True)
     wheels = sorted(dist.glob("*.whl"))
     for w in wheels:
         print("wheel:", w)

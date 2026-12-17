@@ -371,11 +371,14 @@ Binary discovery: `$WEIGHTSMITHY_BIN`, bundled `weightsmithy/_bin/`, `PATH`, the
 repo `target/debug|release` builds. Worked example: `python/examples/peft_to_mode.py`
 (and the matching `.ipynb`).
 
-Platform wheel with the binary bundled (CI in `.github/workflows/wheels.yml`):
+Platform wheels with the binary bundled (CI matrix in
+`.github/workflows/wheels.yml`: 3 OSes × core/llama flavors; the llama flavor
+carries a `+llama` local version so flavors never collide):
 
 ```sh
-python python/scripts/build_wheel.py          # core binary; add --llama for the llama.cpp backend
-pip install python/dist/weightsmithy-0.1.0-*.whl
+python python/scripts/build_wheel.py          # core wheel (2.9 MB)
+python python/scripts/build_wheel.py --llama  # llama wheel (4.8 MB, --backend llama works)
+pip install python/dist/weightsmithy-0.1.0*.whl
 ```
 
 Sharded checkpoints: the safetensors loader accepts a shard directory or a

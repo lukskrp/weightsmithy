@@ -153,6 +153,12 @@ enum Cmd {
         /// HF repo id to fetch --tuned from in the reproduce script.
         #[arg(long)]
         tuned_repo: Option<String>,
+        /// Emit JSONL progress events on stderr (progress/refused/unmatched/done).
+        #[arg(long)]
+        progress: bool,
+        /// Plan only: print the slice plan as JSON and exit (no fitting, no writes).
+        #[arg(long)]
+        dry_run: bool,
         out: PathBuf,
     },
     /// Export LoRA mode(s) as a standard llama.cpp GGUF adapter
@@ -497,6 +503,8 @@ fn cmd_diff_recipe(
     emit_script: Option<PathBuf>,
     base_repo: Option<String>,
     tuned_repo: Option<String>,
+    progress: bool,
+    dry_run: bool,
     out: PathBuf,
 ) -> Result<()> {
     // Architecture guard when both sides are GGUF (same check as
@@ -528,6 +536,33 @@ fn cmd_diff_recipe(
         (a.base_tensor.as_str(), a.tuned_tensor.as_str(), a.patch_name.as_str())
             .cmp(&(b.base_tensor.as_str(), b.tuned_tensor.as_str(), b.patch_name.as_str()))
     });
+    if dry_run {
+        let plan = serde_json::json!({
+            "slices": slices.iter().map(|s| serde_json::json!({
+                "patch_name": s.patch_name,
+                "group": s.group,
+                "base_tensor": s.base_tensor,
+                "tuned_tensor": s.tuned_tensor,
+                "out": s.out,
+                "inn": s.inn,
+                "experts": s.experts,
+                "base_dtype": s.base_dtype,
+                "tuned_dtype": s.tuned_dtype,
+            })).collect::<Vec<_>>(),
+            "unmatched": unmatched,
+            "total_slices": slices.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    if progress {
+        for u in &unmatched {
+            eprintln!(
+                "{}",
+                serde_json::json!({"type": "unmatched", "tensor": u})
+            );
+        }
+    }
     let mut ranks: Vec<usize> = [1usize, 2, 4, 8].into_iter().filter(|&r| r <= max_rank).collect();
     if max_rank > 0 && !ranks.contains(&max_rank) {
         ranks.push(max_rank);
@@ -544,7 +579,7 @@ fn cmd_diff_recipe(
     let mut total_est: u64 = 0;
     let mut base_cache: Option<(String, Vec<usize>, Vec<f32>)> = None;
     let mut tuned_cache: Option<(String, Vec<usize>, Vec<f32>)> = None;
-    for s in &slices {
+    for (i, s) in slices.iter().enumerate() {
         let bdata = fetch_diff_slice(bw.as_ref(), &s.base_tensor, s.base_expert, &s.base_dims, s.inn, s.out, s.experts, &mut base_cache)
             .with_context(|| format!("diff-recipe: fetching base '{}'", s.base_tensor))?;
         let tdata = fetch_diff_slice(tw.as_ref(), &s.tuned_tensor, s.tuned_expert, &s.tuned_dims, s.inn, s.out, s.experts, &mut tuned_cache)
@@ -570,6 +605,18 @@ fn cmd_diff_recipe(
         }
         if rep.kind == "refused" {
             refused += 1;
+        }
+        if progress {
+            if rep.kind == "refused" {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"type": "refused", "tensor": rep.tensor, "reason": rep.note})
+                );
+            }
+            eprintln!(
+                "{}",
+                serde_json::json!({"type": "progress", "done": i + 1, "total": slices.len(), "label": s.patch_name})
+            );
         }
         reports.push(rep);
     }
@@ -617,6 +664,19 @@ fn cmd_diff_recipe(
             base.display(), tuned.display(), out.display(),
         );
         std::fs::write(script, text).with_context(|| format!("writing {}", script.display()))?;
+    }
+    if progress {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "type": "done",
+                "passed": passed,
+                "refused": refused,
+                "unmatched": unmatched.len(),
+                "patches": mode.patches.len(),
+                "bytes_est": total_est,
+            })
+        );
     }
     eprintln!(
         "diff-recipe: {} slices, {} patches, {} refused, {} unmatched, est {} bytes (passed={passed})",
@@ -1106,8 +1166,8 @@ fn real_main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::DiffRecipe { base, tuned, name, max_rel_err, max_rank, max_bytes, noise_mult, tensors, emit_script, base_repo, tuned_repo, out } => {
-            cmd_diff_recipe(base, tuned, name, max_rel_err, max_rank, max_bytes, noise_mult, tensors, emit_script, base_repo, tuned_repo, out)
+        Cmd::DiffRecipe { base, tuned, name, max_rel_err, max_rank, max_bytes, noise_mult, tensors, emit_script, base_repo, tuned_repo, progress, dry_run, out } => {
+            cmd_diff_recipe(base, tuned, name, max_rel_err, max_rank, max_bytes, noise_mult, tensors, emit_script, base_repo, tuned_repo, progress, dry_run, out)
         }
         Cmd::ExportLora { base, modes, out } => {
             #[cfg(feature = "llama")]

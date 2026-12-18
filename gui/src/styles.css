@@ -43,6 +43,7 @@ body {
 
 .stepper {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   list-style: none;
   margin: 16px 24px 0;
@@ -162,6 +163,25 @@ button:not(:disabled):hover { border-color: var(--accent); }
 }
 .banner-warn { background: rgba(217, 161, 59, 0.14); border: 1px solid var(--warn); }
 .banner-bad { background: rgba(224, 93, 93, 0.14); border: 1px solid var(--bad); }
+.banner-ok { background: rgba(63, 185, 111, 0.14); border: 1px solid var(--ok); }
+
+.field { margin-bottom: 16px; }
+.field label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 6px; }
+.field-row { display: flex; align-items: center; gap: 12px; }
+.text-input {
+  width: 100%;
+  max-width: 560px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+}
+.field-row .text-input { width: 140px; }
+.field-hint { color: var(--muted); font-size: 12.5px; margin-top: 5px; max-width: 640px; line-height: 1.4; }
+.inline-hint { margin-left: 6px; }
+.run-actions { display: flex; gap: 10px; margin: 14px 0; }
 
 .file-drop {
   border: 2px dashed var(--border);

@@ -97,7 +97,7 @@ describe("wizard store navigation + compat recompute", () => {
       base: null,
       tuned: null,
       compat: null,
-      job: { status: "idle", lines: [], done: 0, total: 0 },
+      job: { status: "idle", lines: [], done: 0, total: 0, refused: [], unmatched: [], passed: null, bytesEst: null },
     });
   });
 

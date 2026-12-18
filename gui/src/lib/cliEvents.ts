@@ -11,7 +11,14 @@ export type CliEvent =
   | { kind: "progress"; done: number; total: number; label?: string }
   | { kind: "refused"; tensor: string; reason?: string }
   | { kind: "unmatched"; tensor: string }
-  | { kind: "done" }
+  | {
+      kind: "done";
+      passed?: boolean;
+      refused?: number;
+      unmatched?: number;
+      patches?: number;
+      bytesEst?: number;
+    }
   | { kind: "log"; stream: "stdout" | "stderr"; line: string };
 
 export function parseCliEvent(line: string, stream: "stdout" | "stderr" = "stderr"): CliEvent {
@@ -39,7 +46,14 @@ export function parseCliEvent(line: string, stream: "stdout" | "stderr" = "stder
         case "unmatched":
           return { kind: "unmatched", tensor: String(obj.tensor ?? "(unknown tensor)") };
         case "done":
-          return { kind: "done" };
+          return {
+            kind: "done",
+            passed: typeof obj.passed === "boolean" ? obj.passed : undefined,
+            refused: typeof obj.refused === "number" ? obj.refused : undefined,
+            unmatched: typeof obj.unmatched === "number" ? obj.unmatched : undefined,
+            patches: typeof obj.patches === "number" ? obj.patches : undefined,
+            bytesEst: typeof obj.bytes_est === "number" ? obj.bytes_est : undefined,
+          };
         default:
           break;
       }

@@ -14,7 +14,7 @@ describe("App smoke (browser preview mode)", () => {
       base: null,
       tuned: null,
       compat: null,
-      job: { status: "idle", lines: [], done: 0, total: 0 },
+      job: { status: "idle", lines: [], done: 0, total: 0, refused: [], unmatched: [], passed: null, bytesEst: null },
     });
   });
 

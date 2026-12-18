@@ -24,8 +24,20 @@ describe("parseCliEvent", () => {
     });
   });
 
-  it("parses done events", () => {
+  it("parses done events with summary fields", () => {
     expect(parseCliEvent('{"type":"done"}')).toEqual({ kind: "done" });
+    expect(
+      parseCliEvent(
+        '{"type":"done","passed":true,"refused":0,"unmatched":1,"patches":12,"bytes_est":4096}',
+      ),
+    ).toEqual({
+      kind: "done",
+      passed: true,
+      refused: 0,
+      unmatched: 1,
+      patches: 12,
+      bytesEst: 4096,
+    });
   });
 
   it("falls back to log for plain text and malformed JSON", () => {

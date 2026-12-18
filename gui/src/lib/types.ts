@@ -46,4 +46,32 @@ export interface EnvInfo {
   diskFreeBytes: number | null;
 }
 
-export type StepId = "env" | "base" | "tuned" | "extract";
+export type StepId = "env" | "base" | "tuned" | "extract" | "run";
+
+/** Raw extraction settings as edited in the UI (empty name/path = derive). */
+export interface ExtractionSettings {
+  recipeName: string;
+  outPath: string;
+  maxRelErr: number;
+  maxRank: number;
+}
+
+/** One planned diff slice from `diff-recipe --dry-run`. */
+export interface DiffPlanSlice {
+  patchName: string;
+  group: string;
+  baseTensor: string;
+  tunedTensor: string;
+  out: number;
+  inn: number;
+  experts: number;
+  baseDtype: string;
+  tunedDtype: string;
+}
+
+/** Dry-run plan preview (no fitting performed). */
+export interface DiffPlan {
+  totalSlices: number;
+  unmatched: string[];
+  slices: DiffPlanSlice[];
+}

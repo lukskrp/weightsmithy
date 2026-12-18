@@ -1,7 +1,8 @@
 import { Stepper } from "./components/Stepper";
-import { PlaceholderNext } from "./screens/PlaceholderNext";
+import { ExtractRun } from "./screens/ExtractRun";
 import { PickBase } from "./screens/PickBase";
 import { PickTuned } from "./screens/PickTuned";
+import { Settings } from "./screens/Settings";
 import { WelcomeEnv } from "./screens/WelcomeEnv";
 import { canAdvance, useWizard } from "./store";
 
@@ -11,8 +12,8 @@ export default function App() {
   const advance = canAdvance(state);
 
   const footerNote =
-    step === "extract"
-      ? "Extraction settings + run arrive in P2"
+    step === "run"
+      ? "Verify + fidelity step arrives in P3"
       : advance
         ? ""
         : step === "env"
@@ -36,7 +37,8 @@ export default function App() {
         {step === "env" && <WelcomeEnv />}
         {step === "base" && <PickBase />}
         {step === "tuned" && <PickTuned />}
-        {step === "extract" && <PlaceholderNext />}
+        {step === "extract" && <Settings />}
+        {step === "run" && <ExtractRun />}
       </main>
 
       <footer className="app-footer">

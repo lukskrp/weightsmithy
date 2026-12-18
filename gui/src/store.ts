@@ -122,6 +122,26 @@ export const INITIAL_RECLAIM: ReclaimState = {
   override: false,
 };
 
+export interface CudaState {
+  url: string;
+  installedPath: string;
+  useCuda: boolean;
+  downloading: boolean;
+  progressReceived: number;
+  progressTotal: number;
+  error: string | null;
+}
+
+export const INITIAL_CUDA: CudaState = {
+  url: "",
+  installedPath: "",
+  useCuda: false,
+  downloading: false,
+  progressReceived: 0,
+  progressTotal: 0,
+  error: null,
+};
+
 export interface WizardState {
   step: StepId;
   browserMode: boolean;
@@ -140,6 +160,7 @@ export interface WizardState {
   candlePaths: CandlePaths;
   testgen: TestgenState;
   reclaim: ReclaimState;
+  cuda: CudaState;
   setEnv: (env: EnvInfo) => void;
   setBase: (info: ModelInfo | null) => void;
   setTuned: (info: ModelInfo | null) => void;
@@ -160,6 +181,7 @@ export interface WizardState {
   setCandlePaths: (patch: Partial<CandlePaths>) => void;
   setTestgen: (patch: Partial<TestgenState>) => void;
   setReclaim: (patch: Partial<ReclaimState>) => void;
+  setCuda: (patch: Partial<CudaState>) => void;
 }
 
 /** Pure gating rule: may the user advance FROM the current step? */
@@ -192,6 +214,11 @@ export function canAdvance(s: Pick<WizardState, "step" | "env" | "envChecked" | 
   }
 }
 
+/** Effective CUDA sidecar binary path (only when installed + opted in). */
+export function cudaBinPath(s: Pick<WizardState, "cuda">): string | undefined {
+  return s.cuda.useCuda && s.cuda.installedPath ? s.cuda.installedPath : undefined;
+}
+
 function recomputeCompat(base: ModelInfo | null, tuned: ModelInfo | null): CompatReport | null {
   return base && tuned ? compareModels(base, tuned) : null;
 }
@@ -216,6 +243,7 @@ export const useWizard = create<WizardState>()(
       candlePaths: { configPath: "", tokenizerPath: "" },
       testgen: { ...INITIAL_TESTGEN },
       reclaim: { ...INITIAL_RECLAIM },
+      cuda: { ...INITIAL_CUDA },
 
       setEnv: (env) =>
         set({ env, envChecked: true, browserMode: !env.isTauri }),
@@ -306,6 +334,7 @@ export const useWizard = create<WizardState>()(
         set((s) => ({ testgen: { ...s.testgen, ...patch } })),
       setReclaim: (patch) =>
         set((s) => ({ reclaim: { ...s.reclaim, ...patch } })),
+      setCuda: (patch) => set((s) => ({ cuda: { ...s.cuda, ...patch } })),
     }),
     {
       name: "weightsmithy-wizard",
@@ -314,6 +343,13 @@ export const useWizard = create<WizardState>()(
         tuned: s.tuned,
         settings: s.settings,
         candlePaths: s.candlePaths,
+        cuda: {
+          ...s.cuda,
+          downloading: false,
+          progressReceived: 0,
+          progressTotal: 0,
+          error: null,
+        },
       }),
       onRehydrateStorage: () => (s) => {
         if (s) s.compat = recomputeCompat(s.base, s.tuned);

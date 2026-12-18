@@ -3,7 +3,7 @@ import { LogPane } from "../components/LogPane";
 import { backendFor, buildFidelityArgs, parseFidelityReport } from "../lib/prove";
 import { effectiveSettings } from "../lib/settings";
 import { cliStream } from "../lib/tauri";
-import { useWizard } from "../store";
+import { cudaBinPath, useWizard } from "../store";
 
 /** Step 7: measure behavior preservation (greedy agreement + ppl drift). */
 export function Fidelity() {
@@ -16,8 +16,10 @@ export function Fidelity() {
   const appendFidelityLine = useWizard((s) => s.appendFidelityLine);
   const candlePaths = useWizard((s) => s.candlePaths);
   const setCandlePaths = useWizard((s) => s.setCandlePaths);
+  const cuda = useWizard((s) => s.cuda);
 
   const backend = backendFor(base);
+  const cudaBin = cudaBinPath({ cuda });
   const eff = effectiveSettings(settings, tuned);
   const prompts = fidelity.promptsText
     .split("\n")
@@ -50,6 +52,7 @@ export function Fidelity() {
           appendFidelityLine(line);
           if (stream === "stdout") stdoutLines.push(line);
         },
+        backend === "llama" ? cudaBin : undefined,
       );
       const report = parseFidelityReport(stdoutLines.join("\n"));
       setFidelity({ status: report ? "done" : "error", report });
@@ -75,6 +78,9 @@ export function Fidelity() {
       <div className="card">
         <div className="field-row">
           <span className="badge">backend: {backend}</span>
+          {backend === "llama" && cudaBin && (
+            <span className="badge badge-ok">CUDA sidecar</span>
+          )}
           <span className="field-hint">
             Recipe: <span className="mono">{eff.outPath}</span>
           </span>

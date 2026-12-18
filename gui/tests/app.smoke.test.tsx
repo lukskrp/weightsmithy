@@ -24,5 +24,6 @@ describe("App smoke (browser preview mode)", () => {
     expect(screen.getByRole("heading", { name: "Environment check" })).toBeInTheDocument();
     // jsdom has no Tauri internals -> browser-preview banner appears.
     expect(await screen.findByText(/Browser preview/i)).toBeInTheDocument();
+    expect(screen.getByText(/GPU acceleration \(optional CUDA sidecar\)/i)).toBeInTheDocument();
   });
 });

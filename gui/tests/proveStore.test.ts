@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   canAdvance,
+  cudaBinPath,
+  INITIAL_CUDA,
   INITIAL_FIDELITY,
   INITIAL_JOB,
   INITIAL_TESTGEN,
@@ -27,6 +29,8 @@ beforeEach(() => {
     fidelity: { ...INITIAL_FIDELITY },
     candlePaths: { configPath: "", tokenizerPath: "" },
     testgen: { ...INITIAL_TESTGEN },
+    reclaim: { deleted: false, deleting: false, error: null, override: false },
+    cuda: { ...INITIAL_CUDA },
   });
 });
 
@@ -84,5 +88,16 @@ describe("P3 slice setters", () => {
     s.setTestgen({ prompt: "hello" });
     expect(useWizard.getState().testgen.prompt).toBe("hello");
     expect(useWizard.getState().testgen.maxTokens).toBe(40);
+  });
+});
+
+describe("cudaBinPath", () => {
+  it("is undefined unless installed and opted in", () => {
+    const s = useWizard.getState();
+    expect(cudaBinPath(s)).toBeUndefined();
+    s.setCuda({ installedPath: "/app/cuda/weightsmithy.exe" });
+    expect(cudaBinPath(useWizard.getState())).toBeUndefined();
+    s.setCuda({ useCuda: true });
+    expect(cudaBinPath(useWizard.getState())).toBe("/app/cuda/weightsmithy.exe");
   });
 });

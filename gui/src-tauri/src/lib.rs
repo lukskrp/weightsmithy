@@ -3,12 +3,13 @@
 // All heavy lifting stays in the CLI; this layer only brokers processes and
 // forwards their output to the frontend as typed events.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
@@ -28,6 +29,18 @@ fn sidecar(app: &AppHandle) -> Result<tauri_plugin_shell::process::Command, Stri
         .map_err(|e| format!("sidecar not available: {e}"))
 }
 
+/// Spawn target: an explicit binary path (e.g. downloaded CUDA sidecar)
+/// when given, otherwise the bundled sidecar.
+fn spawn_target(
+    app: &AppHandle,
+    bin_path: &Option<String>,
+) -> Result<tauri_plugin_shell::process::Command, String> {
+    match bin_path {
+        Some(p) if !p.trim().is_empty() => Ok(app.shell().command(p.clone())),
+        _ => sidecar(app),
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct CliRunResult {
     code: Option<i32>,
@@ -39,8 +52,12 @@ struct CliRunResult {
 /// Non-zero exits are data, not errors (verify/fidelity report on stdout
 /// before failing) — only spawn/stream failures are Err.
 #[tauri::command]
-async fn cli_run(app: AppHandle, args: Vec<String>) -> Result<CliRunResult, String> {
-    let (mut rx, _child) = sidecar(&app)?
+async fn cli_run(
+    app: AppHandle,
+    args: Vec<String>,
+    bin_path: Option<String>,
+) -> Result<CliRunResult, String> {
+    let (mut rx, _child) = spawn_target(&app, &bin_path)?
         .args(args)
         .spawn()
         .map_err(|e| format!("failed to spawn sidecar: {e}"))?;
@@ -70,10 +87,11 @@ async fn cli_run(app: AppHandle, args: Vec<String>) -> Result<CliRunResult, Stri
 async fn cli_stream(
     app: AppHandle,
     args: Vec<String>,
+    bin_path: Option<String>,
     on_line: Channel<StreamLine>,
     state: State<'_, JobState>,
 ) -> Result<i32, String> {
-    let (mut rx, child) = sidecar(&app)?
+    let (mut rx, child) = spawn_target(&app, &bin_path)?
         .args(args)
         .spawn()
         .map_err(|e| format!("failed to spawn sidecar: {e}"))?;
@@ -171,6 +189,119 @@ async fn trash_file(path: String) -> Result<(), String> {
     trash::delete(&path).map_err(|e| format!("trash {path}: {e}"))
 }
 
+#[derive(Clone, Serialize)]
+struct DownloadProgressWire {
+    received: u64,
+    total: u64,
+}
+
+fn unzip_to(zip_path: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out_file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn find_named_file(root: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().map(|n| n == name).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Download the CUDA sidecar zip, extract it under app-data/cuda-sidecar/,
+/// and return the extracted CLI binary path. Progress is streamed to the
+/// frontend as JSON strings {received,total} on the channel.
+#[tauri::command]
+async fn download_cuda_sidecar(
+    app: AppHandle,
+    url: String,
+    on_progress: Channel<String>,
+) -> Result<String, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir = base.join("cuda-sidecar");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let zip_path = dir.join("download.zip");
+
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download failed: HTTP {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
+    let mut received: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("download interrupted: {e}"))?
+    {
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        received += chunk.len() as u64;
+        let _ = on_progress.send(
+            serde_json::to_string(&DownloadProgressWire { received, total })
+                .unwrap_or_default(),
+        );
+    }
+    drop(file);
+
+    unzip_to(&zip_path, &dir)?;
+    let exe_name = if cfg!(windows) {
+        "weightsmithy.exe"
+    } else {
+        "weightsmithy"
+    };
+    find_named_file(&dir, exe_name)
+        .map(|p| p.to_string_lossy().to_string())
+        .ok_or_else(|| format!("downloaded archive contains no {exe_name}"))
+}
+
+/// Default download URL for this platform's CUDA sidecar release asset.
+#[tauri::command]
+async fn default_cuda_url() -> String {
+    let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        _ => "unknown",
+    };
+    format!(
+        "https://github.com/lukskrp/weightsmithy/releases/latest/download/weightsmithy-cuda-{triple}.zip"
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -185,8 +316,45 @@ pub fn run() {
             file_size,
             file_exists,
             move_file,
-            trash_file
+            trash_file,
+            download_cuda_sidecar,
+            default_cuda_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unzip_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "ws-wizard-unzip-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let zip_path = base.join("in.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("weightsmithy.exe", opts).unwrap();
+            std::io::Write::write_all(&mut w, b"fake-exe").unwrap();
+            w.start_file("bin/cublas64_12.dll", opts).unwrap();
+            std::io::Write::write_all(&mut w, b"dll").unwrap();
+            w.finish().unwrap();
+        }
+        let dest = base.join("out");
+        unzip_to(&zip_path, &dest).unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("weightsmithy.exe")).unwrap(),
+            b"fake-exe"
+        );
+        assert!(dest.join("bin/cublas64_12.dll").exists());
+        assert!(find_named_file(&dest, "weightsmithy.exe").is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

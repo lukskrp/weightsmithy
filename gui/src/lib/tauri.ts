@@ -19,14 +19,14 @@ export interface CliRunResult {
 }
 
 /** Run the sidecar to completion; non-zero exits are data (see CliRunResult). */
-export async function cliRun(args: string[]): Promise<CliRunResult> {
+export async function cliRun(args: string[], binPath?: string): Promise<CliRunResult> {
   requireTauri();
-  return invoke<CliRunResult>("cli_run", { args });
+  return invoke<CliRunResult>("cli_run", { args, binPath: binPath ?? null });
 }
 
 /** Like cliRun but resolves with stdout and throws on non-zero exit. */
-export async function cliRunText(args: string[]): Promise<string> {
-  const r = await cliRun(args);
+export async function cliRunText(args: string[], binPath?: string): Promise<string> {
+  const r = await cliRun(args, binPath);
   if (r.code !== 0) {
     throw new Error((r.stderr || r.stdout).trim() || `weightsmithy exited with code ${r.code}`);
   }
@@ -45,11 +45,44 @@ export interface StreamLine {
 export async function cliStream(
   args: string[],
   onLine: (l: StreamLine) => void,
+  binPath?: string,
 ): Promise<number> {
   requireTauri();
   const channel = new Channel<StreamLine>();
   channel.onmessage = onLine;
-  return invoke<number>("cli_stream", { args, onLine: channel });
+  return invoke<number>("cli_stream", { args, onLine: channel, binPath: binPath ?? null });
+}
+
+export interface DownloadProgress {
+  received: number;
+  total: number;
+}
+
+/**
+ * Download the CUDA sidecar zip from `url`, extract it under the app-data
+ * cuda-sidecar directory, and resolve with the extracted CLI binary path.
+ */
+export async function downloadCudaSidecar(
+  url: string,
+  onProgress: (p: DownloadProgress) => void,
+): Promise<string> {
+  requireTauri();
+  const channel = new Channel<string>();
+  channel.onmessage = (msg) => {
+    try {
+      const p = JSON.parse(msg) as DownloadProgress;
+      onProgress({ received: Number(p.received ?? 0), total: Number(p.total ?? 0) });
+    } catch {
+      // ignore malformed progress payloads
+    }
+  };
+  return invoke<string>("download_cuda_sidecar", { url, onProgress: channel });
+}
+
+/** Default release-asset URL for this platform's CUDA sidecar zip. */
+export async function defaultCudaUrl(): Promise<string> {
+  requireTauri();
+  return invoke<string>("default_cuda_url");
 }
 
 /** Terminate the currently streaming sidecar job (if any). */

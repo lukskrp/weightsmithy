@@ -2,7 +2,7 @@ import { CandlePathsFields } from "../components/CandlePathsFields";
 import { backendFor, buildGenerateArgs, charPrefix, parseGeneration, tokenAgreement } from "../lib/prove";
 import { effectiveSettings } from "../lib/settings";
 import { cliRun } from "../lib/tauri";
-import { useWizard } from "../store";
+import { cudaBinPath, useWizard } from "../store";
 import type { GenResult } from "../lib/types";
 
 /** Step 8: side-by-side test generation, pristine base vs. base+recipe. */
@@ -15,8 +15,10 @@ export function TestGen() {
   const setTestgen = useWizard((s) => s.setTestgen);
   const candlePaths = useWizard((s) => s.candlePaths);
   const setCandlePaths = useWizard((s) => s.setCandlePaths);
+  const cuda = useWizard((s) => s.cuda);
 
   const backend = backendFor(base);
+  const cudaBin = cudaBinPath({ cuda });
   const eff = effectiveSettings(settings, tuned);
   const extracted = job.status === "done";
   const candleMissing =
@@ -39,6 +41,7 @@ export function TestGen() {
           configPath: candlePaths.configPath || undefined,
           tokenizerPath: candlePaths.tokenizerPath || undefined,
         }),
+        backend === "llama" ? cudaBin : undefined,
       );
       if (r.code !== 0) {
         throw new Error((r.stderr || r.stdout).trim() || `weightsmithy exited with code ${r.code}`);
@@ -113,6 +116,9 @@ export function TestGen() {
             />
           </div>
           <span className="badge">backend: {backend}</span>
+          {backend === "llama" && cudaBin && (
+            <span className="badge badge-ok">CUDA sidecar</span>
+          )}
         </div>
       </div>
 

@@ -1,0 +1,2 @@
+# Staged CLI sidecar binaries land here (see gui/scripts/stage-sidecar.mjs).
+# Files are named weightsmithy-<target-triple>[.exe] and are gitignored.

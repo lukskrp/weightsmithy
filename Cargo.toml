@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["gui/src-tauri"]
 members = [
   "crates/weightsmithy-core",
   "crates/weightsmithy-loader-safetensors",

@@ -1,0 +1,25 @@
+[package]
+name = "weightsmithy-wizard"
+version = "0.1.0"
+edition = "2021"
+description = "WeightSmithy Wizard — extract fine-tune recipes from model pairs"
+license = "MIT"
+homepage = "https://github.com/lukskrp/weightsmithy"
+
+[lib]
+name = "weightsmithy_wizard_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fs2 = "0.4"
+
+# Detached from the parent weightsmithy workspace (see root Cargo.toml exclude).
+[workspace]

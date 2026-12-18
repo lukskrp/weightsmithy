@@ -146,6 +146,31 @@ async fn file_size(path: String) -> Result<u64, String> {
         .map_err(|e| format!("cannot stat {path}: {e}"))
 }
 
+/// Whether a path exists.
+#[tauri::command]
+async fn file_exists(path: String) -> Result<bool, String> {
+    Ok(std::path::Path::new(&path).exists())
+}
+
+/// Move a file (rename, falling back to copy+remove across volumes).
+#[tauri::command]
+async fn move_file(src: String, dst: String) -> Result<(), String> {
+    if src == dst {
+        return Ok(());
+    }
+    std::fs::rename(&src, &dst)
+        .or_else(|_| {
+            std::fs::copy(&src, &dst).map(|_| ()).and_then(|_| std::fs::remove_file(&src))
+        })
+        .map_err(|e| format!("move {src} -> {dst}: {e}"))
+}
+
+/// Send a file to the OS Recycle Bin / Trash (recoverable).
+#[tauri::command]
+async fn trash_file(path: String) -> Result<(), String> {
+    trash::delete(&path).map_err(|e| format!("trash {path}: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -157,7 +182,10 @@ pub fn run() {
             cli_stream,
             job_cancel,
             disk_free,
-            file_size
+            file_size,
+            file_exists,
+            move_file,
+            trash_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

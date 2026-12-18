@@ -54,7 +54,9 @@ export type StepId =
   | "run"
   | "verify"
   | "fidelity"
-  | "testgen";
+  | "testgen"
+  | "save"
+  | "finish";
 
 /** Fidelity evidence report (mirrors core FidelityReport JSON). */
 export interface FidelityReport {

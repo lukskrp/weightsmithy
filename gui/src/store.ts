@@ -22,6 +22,8 @@ export const STEP_ORDER: StepId[] = [
   "verify",
   "fidelity",
   "testgen",
+  "save",
+  "finish",
 ];
 
 export interface JobState {
@@ -106,6 +108,20 @@ export const INITIAL_TESTGEN: TestgenState = {
   error: null,
 };
 
+export interface ReclaimState {
+  deleted: boolean;
+  deleting: boolean;
+  error: string | null;
+  override: boolean;
+}
+
+export const INITIAL_RECLAIM: ReclaimState = {
+  deleted: false,
+  deleting: false,
+  error: null,
+  override: false,
+};
+
 export interface WizardState {
   step: StepId;
   browserMode: boolean;
@@ -123,6 +139,7 @@ export interface WizardState {
   fidelity: FidelityState;
   candlePaths: CandlePaths;
   testgen: TestgenState;
+  reclaim: ReclaimState;
   setEnv: (env: EnvInfo) => void;
   setBase: (info: ModelInfo | null) => void;
   setTuned: (info: ModelInfo | null) => void;
@@ -142,6 +159,7 @@ export interface WizardState {
   appendFidelityLine: (line: string) => void;
   setCandlePaths: (patch: Partial<CandlePaths>) => void;
   setTestgen: (patch: Partial<TestgenState>) => void;
+  setReclaim: (patch: Partial<ReclaimState>) => void;
 }
 
 /** Pure gating rule: may the user advance FROM the current step? */
@@ -166,7 +184,11 @@ export function canAdvance(s: Pick<WizardState, "step" | "env" | "envChecked" | 
     case "fidelity":
       return true;
     case "testgen":
-      return false; // save/reclaim steps arrive in P4
+      return s.job.status === "done"; // a recipe file must exist to save/reclaim
+    case "save":
+      return true;
+    case "finish":
+      return false; // terminal in P4
   }
 }
 
@@ -193,6 +215,7 @@ export const useWizard = create<WizardState>()(
       fidelity: { ...INITIAL_FIDELITY },
       candlePaths: { configPath: "", tokenizerPath: "" },
       testgen: { ...INITIAL_TESTGEN },
+      reclaim: { ...INITIAL_RECLAIM },
 
       setEnv: (env) =>
         set({ env, envChecked: true, browserMode: !env.isTauri }),
@@ -281,6 +304,8 @@ export const useWizard = create<WizardState>()(
         set((s) => ({ candlePaths: { ...s.candlePaths, ...patch } })),
       setTestgen: (patch) =>
         set((s) => ({ testgen: { ...s.testgen, ...patch } })),
+      setReclaim: (patch) =>
+        set((s) => ({ reclaim: { ...s.reclaim, ...patch } })),
     }),
     {
       name: "weightsmithy-wizard",

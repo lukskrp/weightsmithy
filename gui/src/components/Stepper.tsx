@@ -10,6 +10,8 @@ const LABELS: Record<StepId, string> = {
   verify: "Verify recipe",
   fidelity: "Fidelity",
   testgen: "Test generation",
+  save: "Save & reclaim",
+  finish: "Finish",
 };
 
 export function Stepper({ current }: { current: StepId }) {

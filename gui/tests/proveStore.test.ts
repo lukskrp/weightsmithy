@@ -46,7 +46,24 @@ describe("P3 step gating", () => {
     const s = useWizard.getState();
     expect(canAdvance({ ...s, step: "verify" })).toBe(true);
     expect(canAdvance({ ...s, step: "fidelity" })).toBe(true);
+    // testgen advances only once extraction produced a recipe (job done)
     expect(canAdvance({ ...s, step: "testgen" })).toBe(false);
+    expect(
+      canAdvance({ ...s, step: "testgen", job: { ...INITIAL_JOB, status: "done" } }),
+    ).toBe(true);
+  });
+
+  it("save is advanceable; finish is terminal", () => {
+    const s = useWizard.getState();
+    expect(canAdvance({ ...s, step: "save" })).toBe(true);
+    expect(canAdvance({ ...s, step: "finish" })).toBe(false);
+  });
+
+  it("setReclaim merges patches", () => {
+    const s = useWizard.getState();
+    s.setReclaim({ override: true });
+    expect(useWizard.getState().reclaim.override).toBe(true);
+    expect(useWizard.getState().reclaim.deleted).toBe(false);
   });
 });
 

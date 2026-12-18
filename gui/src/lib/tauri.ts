@@ -70,6 +70,35 @@ export async function fileSize(path: string): Promise<number> {
   return invoke<number>("file_size", { path });
 }
 
+/** Whether a path exists. */
+export async function fileExists(path: string): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>("file_exists", { path });
+}
+
+/** Move a file (rename, copy+remove fallback across volumes). */
+export async function moveFile(src: string, dst: string): Promise<void> {
+  requireTauri();
+  await invoke("move_file", { src, dst });
+}
+
+/** Send a file to the OS Recycle Bin / Trash (recoverable). */
+export async function trashFile(path: string): Promise<void> {
+  requireTauri();
+  await invoke("trash_file", { path });
+}
+
+/** Native save dialog for the recipe file; null when cancelled / not in Tauri. */
+export async function pickSavePath(defaultPath?: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const picked = await save({
+    defaultPath,
+    filters: [{ name: "WeightSmithy recipe", extensions: ["json"] }],
+  });
+  return typeof picked === "string" ? picked : null;
+}
+
 /** Native open dialog for files with the given extensions; null when cancelled. */
 export async function pickFile(extensions: string[]): Promise<string | null> {
   if (!isTauri()) return null;

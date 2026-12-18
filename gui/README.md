@@ -67,7 +67,9 @@ Windows/Linux/macOS and uploads them as artifacts.
 
 P0 (scaffolding), P1 (environment check, base/tuned pickers,
 compatibility pre-check), P2 (extraction settings, dry-run plan
-preview, streaming extraction run) and P3 (verify, fidelity with
-report attach, side-by-side test generation) are implemented. The
-save/delete finish flow (P4) and packaging polish (P5) follow the
-plan in `~/.opencode/plan/weightsmithy-gui-wizard-plan.md`.
+preview, streaming extraction run), P3 (verify, fidelity with
+report attach, side-by-side test generation) and P4 (save/move
+recipe, verify-gated delete-to-Recycle-Bin reclaim, finish screen
+with inference snippets) are implemented. Packaging polish (P5)
+follows the plan in
+`~/.opencode/plan/weightsmithy-gui-wizard-plan.md`.

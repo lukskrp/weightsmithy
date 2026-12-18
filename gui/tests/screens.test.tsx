@@ -1,7 +1,9 @@
-import { render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ExtractRun } from "../src/screens/ExtractRun";
 import { Fidelity } from "../src/screens/Fidelity";
+import { Finish } from "../src/screens/Finish";
+import { Save } from "../src/screens/Save";
 import { Settings } from "../src/screens/Settings";
 import { TestGen } from "../src/screens/TestGen";
 import { Verify } from "../src/screens/Verify";
@@ -36,6 +38,8 @@ function presetModels() {
   s.setBase(makeInfo("F:\\models\\base.safetensors", ["a.weight", "b.weight"]));
   s.setTuned(makeInfo("F:\\models\\tuned.safetensors", ["a.weight", "b.weight"]));
 }
+
+afterEach(() => cleanup());
 
 beforeEach(() => {
   localStorage.clear();
@@ -122,5 +126,38 @@ describe("TestGen screen", () => {
     useWizard.setState({ job: { ...INITIAL_JOB, status: "done" } });
     render(<TestGen />);
     expect(screen.getByRole("button", { name: "Generate with recipe" })).not.toBeDisabled();
+  });
+});
+
+describe("Save screen (P4 reclaim gate)", () => {
+  it("delete button disabled until verify passes or override is ticked", () => {
+    presetModels();
+    render(<Save />);
+    expect(screen.getByRole("heading", { name: /Save recipe/i })).toBeInTheDocument();
+    const btn = screen.getByRole("button", { name: /Move tuned file to Recycle Bin/i });
+    expect(btn).toBeDisabled();
+
+    fireEvent.click(screen.getByLabelText(/delete anyway \(override\)/i));
+    expect(btn).not.toBeDisabled();
+  });
+
+  it("delete button enabled after verify passes", () => {
+    presetModels();
+    useWizard.getState().setVerify({ status: "done", passed: true });
+    render(<Save />);
+    expect(
+      screen.getByRole("button", { name: /Move tuned file to Recycle Bin/i }),
+    ).not.toBeDisabled();
+  });
+});
+
+describe("Finish screen", () => {
+  it("shows checklist and inference snippet with the recipe path", () => {
+    presetModels();
+    useWizard.setState({ job: { ...INITIAL_JOB, status: "done" } });
+    render(<Finish />);
+    expect(screen.getByRole("heading", { name: /Done — base \+ recipe/i })).toBeInTheDocument();
+    expect(screen.getAllByText(/tuned\.ws\.json/).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Start over" })).toBeInTheDocument();
   });
 });

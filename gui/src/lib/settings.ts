@@ -1,7 +1,7 @@
 import { dirName, pathName } from "./modelInfo";
 import type { DiffPlan, ExtractionSettings, ModelInfo } from "./types";
 
-function joinPath(dir: string, file: string): string {
+export function joinPath(dir: string, file: string): string {
   const sep = dir.includes("\\") ? "\\" : "/";
   return dir.endsWith(sep) || dir.endsWith("/") || dir.endsWith("\\")
     ? `${dir}${file}`

@@ -1,8 +1,11 @@
 import { Stepper } from "./components/Stepper";
 import { ExtractRun } from "./screens/ExtractRun";
+import { Fidelity } from "./screens/Fidelity";
 import { PickBase } from "./screens/PickBase";
 import { PickTuned } from "./screens/PickTuned";
 import { Settings } from "./screens/Settings";
+import { TestGen } from "./screens/TestGen";
+import { Verify } from "./screens/Verify";
 import { WelcomeEnv } from "./screens/WelcomeEnv";
 import { canAdvance, useWizard } from "./store";
 
@@ -12,15 +15,19 @@ export default function App() {
   const advance = canAdvance(state);
 
   const footerNote =
-    step === "run"
-      ? "Verify + fidelity step arrives in P3"
+    step === "testgen"
+      ? "Save + reclaim steps arrive in P4"
       : advance
         ? ""
         : step === "env"
           ? "Waiting for the environment check…"
           : step === "base"
             ? "Pick a base model to continue"
-            : "Pick a compatible tuned model to continue";
+            : step === "tuned"
+              ? "Pick a compatible tuned model to continue"
+              : step === "run"
+                ? "Run extraction to completion to continue"
+                : "";
 
   return (
     <div className="app">
@@ -39,6 +46,9 @@ export default function App() {
         {step === "tuned" && <PickTuned />}
         {step === "extract" && <Settings />}
         {step === "run" && <ExtractRun />}
+        {step === "verify" && <Verify />}
+        {step === "fidelity" && <Fidelity />}
+        {step === "testgen" && <TestGen />}
       </main>
 
       <footer className="app-footer">

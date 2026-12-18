@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { canAdvance, useWizard } from "../src/store";
+import { canAdvance, INITIAL_JOB, useWizard } from "../src/store";
 import type { ModelInfo } from "../src/lib/types";
 
 function makeInfo(names: string[], overrides: Partial<ModelInfo> = {}): ModelInfo {
@@ -34,6 +34,7 @@ const baseState = {
   base: null,
   tuned: null,
   compat: null,
+  job: INITIAL_JOB,
 };
 
 describe("canAdvance gating", () => {

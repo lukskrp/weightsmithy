@@ -1,7 +1,10 @@
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ExtractRun } from "../src/screens/ExtractRun";
+import { Fidelity } from "../src/screens/Fidelity";
 import { Settings } from "../src/screens/Settings";
+import { TestGen } from "../src/screens/TestGen";
+import { Verify } from "../src/screens/Verify";
 import { INITIAL_JOB, useWizard } from "../src/store";
 import type { ModelInfo } from "../src/lib/types";
 
@@ -71,5 +74,53 @@ describe("ExtractRun screen", () => {
     expect(screen.getByRole("heading", { name: "Run extraction" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start extraction" })).not.toBeDisabled();
     expect(screen.getByText("No output yet.")).toBeInTheDocument();
+  });
+});
+
+describe("Verify screen", () => {
+  it("renders heading; Run verify disabled before extraction completes", () => {
+    presetModels();
+    render(<Verify />);
+    expect(screen.getByRole("heading", { name: "Verify recipe" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Run verify" })).toBeDisabled();
+  });
+});
+
+describe("Fidelity screen (GGUF base -> llama backend)", () => {
+  it("shows llama backend badge without candle fields", () => {
+    const base = makeInfo("F:\\models\\base.gguf", ["a.weight", "b.weight"]);
+    base.format = "GGUF";
+    const tuned = makeInfo("F:\\models\\tuned.gguf", ["a.weight", "b.weight"]);
+    tuned.format = "GGUF";
+    const s = useWizard.getState();
+    s.setBase(base);
+    s.setTuned(tuned);
+    render(<Fidelity />);
+    expect(screen.getByRole("heading", { name: "Fidelity check" })).toBeInTheDocument();
+    expect(screen.getByText("backend: llama")).toBeInTheDocument();
+    expect(screen.queryByText("config.json")).not.toBeInTheDocument();
+    // job not done -> Run fidelity disabled
+    expect(screen.getByRole("button", { name: "Run fidelity" })).toBeDisabled();
+  });
+});
+
+describe("TestGen screen", () => {
+  it("disables recipe generation until extraction is done, enables base", () => {
+    const base = makeInfo("F:\\models\\base.gguf", ["a.weight", "b.weight"]);
+    base.format = "GGUF";
+    const tuned = makeInfo("F:\\models\\tuned.gguf", ["a.weight", "b.weight"]);
+    tuned.format = "GGUF";
+    const s = useWizard.getState();
+    s.setBase(base);
+    s.setTuned(tuned);
+    const view = render(<TestGen />);
+    expect(screen.getByRole("heading", { name: "Test generation" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Generate base" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Generate with recipe" })).toBeDisabled();
+    view.unmount();
+
+    useWizard.setState({ job: { ...INITIAL_JOB, status: "done" } });
+    render(<TestGen />);
+    expect(screen.getByRole("button", { name: "Generate with recipe" })).not.toBeDisabled();
   });
 });

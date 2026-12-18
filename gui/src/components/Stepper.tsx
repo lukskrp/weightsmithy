@@ -7,6 +7,9 @@ const LABELS: Record<StepId, string> = {
   tuned: "Tuned model",
   extract: "Extraction",
   run: "Run extraction",
+  verify: "Verify recipe",
+  fidelity: "Fidelity",
+  testgen: "Test generation",
 };
 
 export function Stepper({ current }: { current: StepId }) {

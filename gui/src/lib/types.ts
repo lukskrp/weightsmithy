@@ -46,7 +46,35 @@ export interface EnvInfo {
   diskFreeBytes: number | null;
 }
 
-export type StepId = "env" | "base" | "tuned" | "extract" | "run";
+export type StepId =
+  | "env"
+  | "base"
+  | "tuned"
+  | "extract"
+  | "run"
+  | "verify"
+  | "fidelity"
+  | "testgen";
+
+/** Fidelity evidence report (mirrors core FidelityReport JSON). */
+export interface FidelityReport {
+  prompts: number;
+  agreement: number;
+  basePpl: number;
+  patchedPpl: number;
+  pplDeltaFrac: number;
+  seed: number;
+  passed: boolean;
+  backend: string;
+  backendVersion?: string;
+  ggufArchitecture?: string;
+}
+
+/** One generation result (text + token list as comparable strings). */
+export interface GenResult {
+  text: string;
+  tokens: string[];
+}
 
 /** Raw extraction settings as edited in the UI (empty name/path = derive). */
 export interface ExtractionSettings {

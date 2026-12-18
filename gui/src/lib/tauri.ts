@@ -12,10 +12,25 @@ function requireTauri(): void {
   }
 }
 
-/** Run the sidecar CLI to completion; resolves with stdout, throws with stderr on failure. */
-export async function cliRun(args: string[]): Promise<string> {
+export interface CliRunResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** Run the sidecar to completion; non-zero exits are data (see CliRunResult). */
+export async function cliRun(args: string[]): Promise<CliRunResult> {
   requireTauri();
-  return invoke<string>("cli_run", { args });
+  return invoke<CliRunResult>("cli_run", { args });
+}
+
+/** Like cliRun but resolves with stdout and throws on non-zero exit. */
+export async function cliRunText(args: string[]): Promise<string> {
+  const r = await cliRun(args);
+  if (r.code !== 0) {
+    throw new Error((r.stderr || r.stdout).trim() || `weightsmithy exited with code ${r.code}`);
+  }
+  return r.stdout;
 }
 
 export interface StreamLine {
@@ -55,16 +70,21 @@ export async function fileSize(path: string): Promise<number> {
   return invoke<number>("file_size", { path });
 }
 
-/** Native open dialog for one model file; null when cancelled / not in Tauri. */
-export async function pickModelFile(): Promise<string | null> {
+/** Native open dialog for files with the given extensions; null when cancelled. */
+export async function pickFile(extensions: string[]): Promise<string | null> {
   if (!isTauri()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
     multiple: false,
     directory: false,
-    filters: [{ name: "Model weights", extensions: ["safetensors", "gguf"] }],
+    filters: [{ name: "Files", extensions }],
   });
   return typeof picked === "string" ? picked : null;
+}
+
+/** Native open dialog for one model file; null when cancelled / not in Tauri. */
+export async function pickModelFile(): Promise<string | null> {
+  return pickFile(["safetensors", "gguf"]);
 }
 
 /** Subscribe to webview drag-drop events; returns an unsubscribe function. */

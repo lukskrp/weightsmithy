@@ -28,9 +28,18 @@ fn sidecar(app: &AppHandle) -> Result<tauri_plugin_shell::process::Command, Stri
         .map_err(|e| format!("sidecar not available: {e}"))
 }
 
-/// Run the CLI to completion; Ok(stdout) on exit code 0, Err(stderr) otherwise.
+#[derive(Clone, Serialize)]
+struct CliRunResult {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run the CLI to completion and return {code, stdout, stderr}.
+/// Non-zero exits are data, not errors (verify/fidelity report on stdout
+/// before failing) — only spawn/stream failures are Err.
 #[tauri::command]
-async fn cli_run(app: AppHandle, args: Vec<String>) -> Result<String, String> {
+async fn cli_run(app: AppHandle, args: Vec<String>) -> Result<CliRunResult, String> {
     let (mut rx, _child) = sidecar(&app)?
         .args(args)
         .spawn()
@@ -42,14 +51,11 @@ async fn cli_run(app: AppHandle, args: Vec<String>) -> Result<String, String> {
             CommandEvent::Stdout(bytes) => out.push_str(&String::from_utf8_lossy(&bytes)),
             CommandEvent::Stderr(bytes) => err.push_str(&String::from_utf8_lossy(&bytes)),
             CommandEvent::Terminated(payload) => {
-                if payload.code == Some(0) {
-                    return Ok(out);
-                }
-                return Err(format!(
-                    "weightsmithy exited with code {:?}\n{}",
-                    payload.code,
-                    if err.trim().is_empty() { out } else { err }
-                ));
+                return Ok(CliRunResult {
+                    code: payload.code,
+                    stdout: out,
+                    stderr: err,
+                });
             }
             CommandEvent::Error(msg) => return Err(msg),
             _ => {}

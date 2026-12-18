@@ -28,8 +28,8 @@ export function WelcomeEnv() {
     let sidecarDetail: string | undefined;
     try {
       const help = await cliRun(["--help"]);
-      sidecarOk = help.trim().length > 0;
-      sidecarDetail = help.split("\n")[0];
+      sidecarOk = help.code === 0 && help.stdout.trim().length > 0;
+      sidecarDetail = (help.stdout || help.stderr).split("\n")[0];
     } catch (e) {
       sidecarDetail = String(e);
     }

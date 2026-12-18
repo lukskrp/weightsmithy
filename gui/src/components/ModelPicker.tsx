@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FileDrop } from "../components/FileDrop";
-import { cliRun, diskFree, fileSize, pickModelFile } from "../lib/tauri";
+import { cliRunText, diskFree, fileSize, pickModelFile } from "../lib/tauri";
 import { buildModelInfo, dirName, formatBytes, parseStatsJson } from "../lib/modelInfo";
 import type { ModelInfo } from "../lib/types";
 
@@ -24,7 +24,7 @@ export function ModelPicker({ title, description, value, onPicked }: Props) {
     try {
       const [size, statsText] = await Promise.all([
         fileSize(path),
-        cliRun(["stats", "--json", path]),
+        cliRunText(["stats", "--json", path]),
       ]);
       const info = buildModelInfo(path, size, parseStatsJson(statsText));
       onPicked(info);

@@ -1,4 +1,4 @@
-import { cliRun } from "../lib/tauri";
+import { cliRunText } from "../lib/tauri";
 import {
   buildDiffRecipeArgs,
   effectiveSettings,
@@ -30,7 +30,7 @@ export function Settings() {
     setPlanLoading(true);
     setPlanError(null);
     try {
-      const text = await cliRun(
+      const text = await cliRunText(
         buildDiffRecipeArgs({
           basePath: base.path,
           tunedPath: tuned.path,

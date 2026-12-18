@@ -1,0 +1,71 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  canAdvance,
+  INITIAL_FIDELITY,
+  INITIAL_JOB,
+  INITIAL_TESTGEN,
+  INITIAL_VERIFY,
+  useWizard,
+} from "../src/store";
+
+beforeEach(() => {
+  localStorage.clear();
+  useWizard.setState({
+    step: "env",
+    browserMode: false,
+    env: null,
+    envChecked: false,
+    base: null,
+    tuned: null,
+    compat: null,
+    settings: { recipeName: "", outPath: "", maxRelErr: 0.05, maxRank: 8 },
+    plan: null,
+    planLoading: false,
+    planError: null,
+    job: { ...INITIAL_JOB },
+    verify: { ...INITIAL_VERIFY },
+    fidelity: { ...INITIAL_FIDELITY },
+    candlePaths: { configPath: "", tokenizerPath: "" },
+    testgen: { ...INITIAL_TESTGEN },
+  });
+});
+
+describe("P3 step gating", () => {
+  it("run -> verify requires a completed extraction job", () => {
+    const s = useWizard.getState();
+    expect(canAdvance({ ...s, step: "run" })).toBe(false);
+    expect(
+      canAdvance({ ...s, step: "run", job: { ...INITIAL_JOB, status: "done" } }),
+    ).toBe(true);
+    expect(
+      canAdvance({ ...s, step: "run", job: { ...INITIAL_JOB, status: "error" } }),
+    ).toBe(false);
+  });
+
+  it("verify -> fidelity -> testgen: first two free, testgen terminal in P3", () => {
+    const s = useWizard.getState();
+    expect(canAdvance({ ...s, step: "verify" })).toBe(true);
+    expect(canAdvance({ ...s, step: "fidelity" })).toBe(true);
+    expect(canAdvance({ ...s, step: "testgen" })).toBe(false);
+  });
+});
+
+describe("P3 slice setters", () => {
+  it("setVerify/setFidelity/setTestgen merge patches", () => {
+    const s = useWizard.getState();
+    s.setVerify({ requireFidelity: true, maxBytesText: "2048" });
+    expect(useWizard.getState().verify.requireFidelity).toBe(true);
+    expect(useWizard.getState().verify.maxBytesText).toBe("2048");
+
+    s.setFidelity({ attach: false, maxTokens: 16 });
+    expect(useWizard.getState().fidelity.attach).toBe(false);
+    expect(useWizard.getState().fidelity.maxTokens).toBe(16);
+
+    s.appendFidelityLine("line one");
+    expect(useWizard.getState().fidelity.lines).toEqual(["line one"]);
+
+    s.setTestgen({ prompt: "hello" });
+    expect(useWizard.getState().testgen.prompt).toBe("hello");
+    expect(useWizard.getState().testgen.maxTokens).toBe(40);
+  });
+});

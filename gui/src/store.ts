@@ -7,11 +7,22 @@ import type {
   DiffPlan,
   EnvInfo,
   ExtractionSettings,
+  FidelityReport,
+  GenResult,
   ModelInfo,
   StepId,
 } from "./lib/types";
 
-export const STEP_ORDER: StepId[] = ["env", "base", "tuned", "extract", "run"];
+export const STEP_ORDER: StepId[] = [
+  "env",
+  "base",
+  "tuned",
+  "extract",
+  "run",
+  "verify",
+  "fidelity",
+  "testgen",
+];
 
 export interface JobState {
   status: "idle" | "running" | "done" | "error";
@@ -36,6 +47,65 @@ export const INITIAL_JOB: JobState = {
   bytesEst: null,
 };
 
+export interface VerifyState {
+  status: "idle" | "running" | "done" | "error";
+  passed: boolean | null;
+  output: string;
+  maxBytesText: string;
+  requireFidelity: boolean;
+}
+
+export const INITIAL_VERIFY: VerifyState = {
+  status: "idle",
+  passed: null,
+  output: "",
+  maxBytesText: "",
+  requireFidelity: false,
+};
+
+export interface FidelityState {
+  status: "idle" | "running" | "done" | "error";
+  report: FidelityReport | null;
+  lines: string[];
+  promptsText: string;
+  maxTokens: number;
+  attach: boolean;
+}
+
+export const INITIAL_FIDELITY: FidelityState = {
+  status: "idle",
+  report: null,
+  lines: [],
+  promptsText: "Write a haiku about the sea:\nAnswer tersely: photosynthesis.",
+  maxTokens: 32,
+  attach: true,
+};
+
+export interface CandlePaths {
+  configPath: string;
+  tokenizerPath: string;
+}
+
+export interface TestgenState {
+  prompt: string;
+  maxTokens: number;
+  temperature: number;
+  baseOut: GenResult | null;
+  patchedOut: GenResult | null;
+  running: "base" | "patched" | null;
+  error: string | null;
+}
+
+export const INITIAL_TESTGEN: TestgenState = {
+  prompt: "Write a haiku about the sea:",
+  maxTokens: 40,
+  temperature: 0,
+  baseOut: null,
+  patchedOut: null,
+  running: null,
+  error: null,
+};
+
 export interface WizardState {
   step: StepId;
   browserMode: boolean;
@@ -49,6 +119,10 @@ export interface WizardState {
   planLoading: boolean;
   planError: string | null;
   job: JobState;
+  verify: VerifyState;
+  fidelity: FidelityState;
+  candlePaths: CandlePaths;
+  testgen: TestgenState;
   setEnv: (env: EnvInfo) => void;
   setBase: (info: ModelInfo | null) => void;
   setTuned: (info: ModelInfo | null) => void;
@@ -63,10 +137,15 @@ export interface WizardState {
   appendJobLine: (line: string) => void;
   applyEvent: (ev: CliEvent) => void;
   resetJob: () => void;
+  setVerify: (patch: Partial<VerifyState>) => void;
+  setFidelity: (patch: Partial<FidelityState>) => void;
+  appendFidelityLine: (line: string) => void;
+  setCandlePaths: (patch: Partial<CandlePaths>) => void;
+  setTestgen: (patch: Partial<TestgenState>) => void;
 }
 
 /** Pure gating rule: may the user advance FROM the current step? */
-export function canAdvance(s: Pick<WizardState, "step" | "env" | "envChecked" | "browserMode" | "base" | "tuned" | "compat">): boolean {
+export function canAdvance(s: Pick<WizardState, "step" | "env" | "envChecked" | "browserMode" | "base" | "tuned" | "compat" | "job">): boolean {
   switch (s.step) {
     case "env":
       return s.envChecked && (s.browserMode || (s.env?.sidecarOk ?? false));
@@ -81,7 +160,13 @@ export function canAdvance(s: Pick<WizardState, "step" | "env" | "envChecked" | 
     case "extract":
       return true; // settings are always advanceable; validation is inline
     case "run":
-      return false; // verify step arrives in P3
+      return s.job.status === "done"; // extraction produced a recipe file
+    case "verify":
+      return true;
+    case "fidelity":
+      return true;
+    case "testgen":
+      return false; // save/reclaim steps arrive in P4
   }
 }
 
@@ -104,6 +189,10 @@ export const useWizard = create<WizardState>()(
       planLoading: false,
       planError: null,
       job: { ...INITIAL_JOB },
+      verify: { ...INITIAL_VERIFY },
+      fidelity: { ...INITIAL_FIDELITY },
+      candlePaths: { configPath: "", tokenizerPath: "" },
+      testgen: { ...INITIAL_TESTGEN },
 
       setEnv: (env) =>
         set({ env, envChecked: true, browserMode: !env.isTauri }),
@@ -177,6 +266,21 @@ export const useWizard = create<WizardState>()(
         }),
 
       resetJob: () => set({ job: { ...INITIAL_JOB } }),
+
+      setVerify: (patch) => set((s) => ({ verify: { ...s.verify, ...patch } })),
+      setFidelity: (patch) =>
+        set((s) => ({ fidelity: { ...s.fidelity, ...patch } })),
+      appendFidelityLine: (line) =>
+        set((s) => ({
+          fidelity: {
+            ...s.fidelity,
+            lines: [...s.fidelity.lines.slice(-400), line],
+          },
+        })),
+      setCandlePaths: (patch) =>
+        set((s) => ({ candlePaths: { ...s.candlePaths, ...patch } })),
+      setTestgen: (patch) =>
+        set((s) => ({ testgen: { ...s.testgen, ...patch } })),
     }),
     {
       name: "weightsmithy-wizard",
@@ -184,6 +288,7 @@ export const useWizard = create<WizardState>()(
         base: s.base,
         tuned: s.tuned,
         settings: s.settings,
+        candlePaths: s.candlePaths,
       }),
       onRehydrateStorage: () => (s) => {
         if (s) s.compat = recomputeCompat(s.base, s.tuned);

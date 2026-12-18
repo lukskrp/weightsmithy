@@ -1,0 +1,98 @@
+name: gui
+
+on:
+  push:
+    tags: ["v*"]
+    paths:
+      - "gui/**"
+      - ".github/workflows/gui.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: gui tests (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install JS dependencies
+        working-directory: gui
+        run: npm ci
+      - name: Vitest suite
+        working-directory: gui
+        run: npm test
+
+  build:
+    name: gui installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          echo "LIBCLANG_PATH=$(dirname $(find /usr/lib/llvm-* -name libclang.so | head -1))" >> "$GITHUB_ENV"
+      - name: Install C++ toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install -y llvm cmake
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+          echo "CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - name: Install C++ toolchain (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install llvm cmake
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+      - name: Cache Rust builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            gui/src-tauri/target
+          key: gui-${{ matrix.os }}-${{ hashFiles('gui/src-tauri/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: |
+            gui-${{ matrix.os }}-
+      - name: Build CLI sidecar (llama CPU flavor)
+        shell: bash
+        run: cargo build --release -p weightsmithy-cli --features llama
+      - name: Install JS dependencies
+        working-directory: gui
+        run: npm ci
+      - name: Stage sidecar binary
+        working-directory: gui
+        run: npm run stage:sidecar
+      - name: Build Tauri installer bundles
+        working-directory: gui
+        run: npm run tauri build
+        env:
+          # Linux AppImage needs linuxdeploy helpers; keep default targets.
+          TAURI_BUNDLER_NO_DOWNLOAD: "false"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-${{ matrix.os }}
+          path: |
+            gui/src-tauri/target/release/bundle/**
+          if-no-files-found: warn

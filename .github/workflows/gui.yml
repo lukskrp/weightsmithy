@@ -84,12 +84,17 @@ jobs:
       - name: Stage sidecar binary
         working-directory: gui
         run: npm run stage:sidecar
-      - name: Build Tauri installer bundles
+      - name: Build Tauri installer bundles (retry once on flaky downloads)
         working-directory: gui
-        run: npm run tauri build
-        env:
-          # Linux AppImage needs linuxdeploy helpers; keep default targets.
-          TAURI_BUNDLER_NO_DOWNLOAD: "false"
+        shell: bash
+        run: |
+          for attempt in 1 2; do
+            if npm run tauri build; then exit 0; fi
+            echo "tauri build attempt $attempt failed; retrying in 15s..."
+            sleep 15
+          done
+          echo "tauri build failed after 2 attempts"
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: gui-${{ matrix.os }}

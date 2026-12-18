@@ -88,8 +88,12 @@ jobs:
         working-directory: gui
         shell: bash
         run: |
+          # Linux: deb+rpm only (AppImage bundles GTK/WebKit -> ~293 MB
+          # artifact and was the flaky linuxdeploy step in runs 2-3).
+          BUNDLES=""
+          if [ "$RUNNER_OS" = "Linux" ]; then BUNDLES="--bundles deb,rpm"; fi
           for attempt in 1 2; do
-            if npm run tauri build; then exit 0; fi
+            if npm run tauri build -- $BUNDLES; then exit 0; fi
             echo "tauri build attempt $attempt failed; retrying in 15s..."
             sleep 15
           done

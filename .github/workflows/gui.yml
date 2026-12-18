@@ -90,6 +90,9 @@ jobs:
         run: |
           # Linux: deb+rpm only (AppImage bundles GTK/WebKit -> ~293 MB
           # artifact and was the flaky linuxdeploy step in runs 2-3).
+          # Clean first: the restored cargo cache may contain bundle
+          # outputs from older runs, which the upload glob would scoop up.
+          rm -rf src-tauri/target/release/bundle
           BUNDLES=""
           if [ "$RUNNER_OS" = "Linux" ]; then BUNDLES="--bundles deb,rpm"; fi
           for attempt in 1 2; do

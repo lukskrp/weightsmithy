@@ -81,6 +81,15 @@ body {
   color: var(--accent-text);
   border-color: var(--accent);
 }
+.stepper-sep {
+  align-self: center;
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: -1px;
+  user-select: none;
+  list-style: none;
+}
 
 .app-main {
   flex: 1;

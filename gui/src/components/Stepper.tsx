@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { STEP_ORDER } from "../store";
 import type { StepId } from "../lib/types";
 
@@ -19,17 +20,23 @@ export function Stepper({ current }: { current: StepId }) {
   return (
     <ol className="stepper" aria-label="Wizard steps">
       {STEP_ORDER.map((id, i) => (
-        <li
-          key={id}
-          className={
-            "stepper-step" +
-            (i === currentIdx ? " is-current" : "") +
-            (i < currentIdx ? " is-done" : "")
-          }
-        >
-          <span className="stepper-dot">{i < currentIdx ? "✓" : i + 1}</span>
-          <span>{LABELS[id]}</span>
-        </li>
+        <Fragment key={id}>
+          {i > 0 && (
+            <li className="stepper-sep" aria-hidden="true">
+              &gt;&gt;
+            </li>
+          )}
+          <li
+            className={
+              "stepper-step" +
+              (i === currentIdx ? " is-current" : "") +
+              (i < currentIdx ? " is-done" : "")
+            }
+          >
+            <span className="stepper-dot">{i < currentIdx ? "✓" : i + 1}</span>
+            <span>{LABELS[id]}</span>
+          </li>
+        </Fragment>
       ))}
     </ol>
   );

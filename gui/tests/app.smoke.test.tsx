@@ -25,5 +25,7 @@ describe("App smoke (browser preview mode)", () => {
     // jsdom has no Tauri internals -> browser-preview banner appears.
     expect(await screen.findByText(/Browser preview/i)).toBeInTheDocument();
     expect(screen.getByText(/GPU acceleration \(optional CUDA sidecar\)/i)).toBeInTheDocument();
+    // >> progression separators between the 10 wizard steps
+    expect(screen.getAllByText(">>")).toHaveLength(9);
   });
 });

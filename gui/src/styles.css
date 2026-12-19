@@ -29,6 +29,7 @@ body {
 
 .app-header {
   padding: 18px 24px 4px;
+  text-align: center;
 }
 .app-header h1 {
   margin: 0;
@@ -84,8 +85,8 @@ body {
 .stepper-sep {
   align-self: center;
   color: var(--muted);
-  font-weight: 700;
-  font-size: 13px;
+  font-weight: 900;
+  font-size: 20px;
   letter-spacing: -1px;
   user-select: none;
   list-style: none;

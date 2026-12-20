@@ -24,16 +24,16 @@ class bdist_wheel(_BW):
 # platform-specific even though the Python code is pure. Build via
 # python/scripts/build_wheel.py (compiles + copies the binary first).
 # The llama flavor carries a +llama local version so core/llama wheels for
-# the same platform+python never collide. Version is dynamic (pyproject):
-# env override wins, then the llama flavor suffix, then the base version.
-if os.environ.get("WEIGHTSMITHY_VERSION"):
-    VERSION = os.environ["WEIGHTSMITHY_VERSION"]
-elif os.environ.get("WEIGHTSMITHY_CUDA_WHEEL") == "1":
-    VERSION = "0.1.0+llama.cuda"
+# the same platform+python never collide. WEIGHTSMITHY_VERSION, when set
+# (CI derives it from the git tag, e.g. v0.1.0-alpha.1 -> 0.1.0a1), is the
+# base version to which flavor suffixes still append.
+_base = os.environ.get("WEIGHTSMITHY_VERSION") or "0.1.0"
+if os.environ.get("WEIGHTSMITHY_CUDA_WHEEL") == "1":
+    VERSION = f"{_base}+llama.cuda"
 elif os.environ.get("WEIGHTSMITHY_LLAMA_WHEEL") == "1":
-    VERSION = "0.1.0+llama"
+    VERSION = f"{_base}+llama"
 else:
-    VERSION = "0.1.0"
+    VERSION = _base
 setup(
     packages=find_packages(),
     package_data={"weightsmithy": ["_bin/*"]},

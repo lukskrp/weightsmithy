@@ -41,6 +41,14 @@ jobs:
         with:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
+      - name: Set Python version from tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          V="${V/-alpha./a}"
+          echo "WEIGHTSMITHY_VERSION=$V" >> "$GITHUB_ENV"
+          echo "Packaging version $V"
       - name: Install C++ toolchain (llama/cuda flavors)
         if: matrix.flavor != 'core'
         shell: bash

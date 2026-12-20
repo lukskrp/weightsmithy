@@ -60,9 +60,18 @@ jobs:
           $stage = "stage-cuda-sidecar"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target/release/weightsmithy.exe $stage/
-          Copy-Item "$env:CUDA_PATH\bin\x64\cublas64_12.dll" $stage/
-          Copy-Item "$env:CUDA_PATH\bin\x64\cublasLt64_12.dll" $stage/
-          Copy-Item "$env:CUDA_PATH\bin\x64\cudart64_12.dll" $stage/
+          # CUDA 12.8 network installs don't always place runtime DLLs in
+          # bin\x64 (wheels run 50376464845 hit the same layout) — locate
+          # each DLL anywhere under CUDA_PATH instead of assuming a path.
+          foreach ($dll in "cublas64_12.dll","cublasLt64_12.dll","cudart64_12.dll") {
+            $found = Get-ChildItem "$env:CUDA_PATH" -Recurse -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $found) {
+              Write-Error "DLL not found under CUDA_PATH: $dll"
+              Get-ChildItem "$env:CUDA_PATH\bin" -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue | Select-Object -First 20 FullName
+              exit 1
+            }
+            Copy-Item $found.FullName $stage/
+          }
           Get-ChildItem $stage | Select-Object Name,Length | Format-Table -AutoSize
           Compress-Archive -Path "$stage\*" -DestinationPath "weightsmithy-cuda-x86_64-pc-windows-msvc.zip" -Force
       - uses: actions/upload-artifact@v4

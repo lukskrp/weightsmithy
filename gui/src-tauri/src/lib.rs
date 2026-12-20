@@ -298,7 +298,7 @@ async fn default_cuda_url() -> String {
         _ => "unknown",
     };
     format!(
-        "https://github.com/lukskrp/weightsmithy/releases/latest/download/weightsmithy-cuda-{triple}.zip"
+        "https://github.com/lukskrp/weightsmithy/releases/download/cuda-sidecar/weightsmithy-cuda-{triple}.zip"
     )
 }
 

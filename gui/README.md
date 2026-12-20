@@ -80,11 +80,14 @@ in CI secrets (`TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`), set
 `.sig` assets on release. Until then, updates are manual downloads.
 
 **CUDA sidecar downloads** (Step 1 GPU card) expect a GitHub Release
-asset named `weightsmithy-cuda-<target-triple>.zip` containing the
-llama-cuda CLI as `weightsmithy[.exe]` plus its CUDA runtime DLLs at
-the archive root (subfolders are searched recursively). Until the
-first release publishes that asset, the download button will report
-the HTTP 404 — CPU extraction/verify/generation work regardless.
+asset named `weightsmithy-cuda-<target-triple>.zip` on the rolling
+`cuda-sidecar` release, containing the llama-cuda CLI as
+`weightsmithy[.exe]` plus its CUDA runtime DLLs at the archive root
+(subfolders are searched recursively). The asset is built and
+published by `.github/workflows/cuda-sidecar.yml`
+(`workflow_dispatch`, multi-arch `80;86;89;90`, CUDA 12.8). Until a
+release is published that way, the download button will report the
+HTTP 404 — CPU extraction/verify/generation work regardless.
 
 ## Layout
 

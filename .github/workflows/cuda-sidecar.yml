@@ -1,0 +1,135 @@
+name: cuda-sidecar
+
+# Builds standalone CUDA sidecar zips (CLI exe + CUDA runtime libs) for
+# Windows/Linux and publishes them to a rolling GitHub release. The GUI's
+# Step-1 "Download CUDA sidecar" button fetches:
+#   https://github.com/lukskrp/weightsmithy/releases/download/cuda-sidecar/weightsmithy-cuda-<triple>.zip
+# Dispatch manually (workflow_dispatch) to (re)publish. Multi-arch by
+# design: CMAKE_CUDA_ARCHITECTURES=80;86;89;90 covers Ampere->Hopper.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish/update assets on"
+        required: true
+        default: "cuda-sidecar"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: cuda sidecar (windows)
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install C++ toolchain
+        shell: bash
+        run: |
+          choco install -y llvm cmake
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+          echo "CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+          echo "CMAKE_CUDA_ARCHITECTURES=80;86;89;90" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+      - name: Install CUDA toolkit 12.8 (with cublas runtime)
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+      - name: Cache Rust builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cuda-sidecar-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cuda-sidecar-windows-
+      - name: Build CLI (llama-cuda, multi-arch)
+        shell: bash
+        run: cargo build --release -p weightsmithy-cli --features llama-cuda
+      - name: Package sidecar zip
+        shell: pwsh
+        run: |
+          $stage = "stage-cuda-sidecar"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/weightsmithy.exe $stage/
+          Copy-Item "$env:CUDA_PATH\bin\x64\cublas64_12.dll" $stage/
+          Copy-Item "$env:CUDA_PATH\bin\x64\cublasLt64_12.dll" $stage/
+          Copy-Item "$env:CUDA_PATH\bin\x64\cudart64_12.dll" $stage/
+          Get-ChildItem $stage | Select-Object Name,Length | Format-Table -AutoSize
+          Compress-Archive -Path "$stage\*" -DestinationPath "weightsmithy-cuda-x86_64-pc-windows-msvc.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-sidecar-windows
+          path: weightsmithy-cuda-x86_64-pc-windows-msvc.zip
+
+  linux:
+    name: cuda sidecar (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install C++ toolchain
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev zip
+          echo "LIBCLANG_PATH=$(dirname $(find /usr/lib/llvm-* -name libclang.so | head -1))" >> "$GITHUB_ENV"
+          echo "CMAKE_CUDA_ARCHITECTURES=80;86;89;90" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+      - name: Install CUDA toolkit 12.8
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+      - name: Cache Rust builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cuda-sidecar-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cuda-sidecar-linux-
+      - name: Build CLI (llama-cuda, multi-arch)
+        shell: bash
+        run: cargo build --release -p weightsmithy-cli --features llama-cuda
+      - name: Package sidecar zip
+        shell: bash
+        run: |
+          mkdir -p stage-cuda-sidecar
+          cp target/release/weightsmithy stage-cuda-sidecar/
+          cp -L "$CUDA_PATH/lib64/libcublas.so.12" "$CUDA_PATH/lib64/libcublasLt.so.12" "$CUDA_PATH/lib64/libcudart.so.12" stage-cuda-sidecar/
+          ls -la stage-cuda-sidecar
+          (cd stage-cuda-sidecar && zip -qr ../weightsmithy-cuda-x86_64-unknown-linux-gnu.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-sidecar-linux
+          path: weightsmithy-cuda-x86_64-unknown-linux-gnu.zip
+
+  publish:
+    name: publish release assets
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "cuda-sidecar-*"
+          path: assets
+          merge-multiple: true
+      - name: Publish to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: CUDA sidecar (rolling)
+          prerelease: false
+          files: assets/*.zip

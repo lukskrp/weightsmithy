@@ -1,17 +1,24 @@
 # WeightSmithy promo video (Remotion)
 
-A ~90-second, 1920×1080, 30 fps promotional video for WeightSmithy,
+A ~100-second, 1920×1080, 30 fps promotional video for WeightSmithy,
 built entirely in code with [Remotion](https://www.remotion.dev):
 animated diagrams, a simulated terminal, and burned-in captions over
-a British male neural TTS narration (`en-GB-RyanNeural`, +12% rate).
+a Kokoro `bm_george` narration (Apache-2.0, local, speed 0.95 — an
+older British documentary register chosen after A/B auditions against
+Edge Ryan/Thomas voices; see `scripts/audition_*.py`). The earlier
+Ryan-narrated render is kept backed up at
+`out/weightsmithy-promo-ryan.mp4` (gitignored).
 
 ## Regenerate
 
 ```sh
 # prerequisites: Node 22+, ffmpeg on PATH (or Remotion's bundled compositor)
-pip install edge-tts mutagen        # only needed to regenerate narration
+# voiceover needs the Kokoro venv (see scripts/generate-voiceover.py docstring):
+#   python -m venv .kokoro-venv
+#   .kokoro-venv\Scripts\pip install "kokoro>=0.9.4" soundfile "misaki[en]" "torch==2.8.0"
+#   .kokoro-venv\Scripts\python -m spacy download en_core_web_sm
 npm install
-npm run voiceover                   # optional: re-synthesize TTS + timings
+.kokoro-venv\Scripts\python scripts/generate-voiceover.py   # optional: re-synthesize TTS + timings
 npm run dev                         # Remotion Studio preview
 npm run render                      # -> out/weightsmithy-promo.mp4
 ```
@@ -46,6 +53,7 @@ Alternatives considered:
 
 ## Specs (current render)
 
-2736 frames ≈ 91.2 s · 1920×1080@30 · H.264 MP4 ≈ 8.5 MB · AAC narration.
+2989 frames ≈ 99.6 s · 1920×1080@30 · H.264 MP4 ≈ 9.0 MB · AAC narration
+(Kokoro `bm_george` @0.95, 24 kHz WAV sources, peak-normalised).
 Numbers shown on screen are measured alpha results (SQuAD 3.6e-6 exact
 recovery; SmolLM2 fidelity agreement 0.81 / ppl −0.3%).

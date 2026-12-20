@@ -1,23 +1,32 @@
-"""Generate per-sentence British-male TTS narration (Edge neural voice)
+"""Generate per-sentence narration with Kokoro bm_george (Apache-2.0),
 plus promo/src/voiceover/timings.json consumed by the Remotion timeline.
 
-Voice: en-GB-RyanNeural at -8% rate (crisp older British male narrator).
-Each sentence is synthesized separately so burned-in captions can sync
-exactly; scene tails are padded so the total lands near 90 seconds.
+Voice: hexgrad/Kokoro-82M, British male `bm_george` at speed 0.95 —
+chosen over Edge en-GB-RyanNeural for its older documentary register
+(and clean local licensing). Each sentence is synthesized separately
+so burned-in captions sync exactly; scene tails pad the total to ~90s.
 
-Usage:  pip install edge-tts mutagen && npm run voiceover
+Setup (isolated venv; see scripts/audition_kokoro.py for rationale):
+    python -m venv .kokoro-venv
+    .kokoro-venv\\Scripts\\pip install "kokoro>=0.9.4" soundfile
+    .kokoro-venv\\Scripts\\pip install "misaki[en]" "torch==2.8.0"
+    .kokoro-venv\\Scripts\\python -m spacy download en_core_web_sm
+Run:
+    .kokoro-venv\\Scripts\\python scripts/generate-voiceover.py
 """
 
-import asyncio
 import json
 import math
 import os
 
-import edge_tts
-from mutagen.mp3 import MP3
+import numpy as np
+import soundfile as sf
+import torch
+from kokoro import KPipeline
 
-VOICE = "en-GB-RyanNeural"
-RATE = "+12%"
+VOICE = "bm_george"
+SPEED = 0.95
+SR = 24000
 FPS = 30
 TARGET_FRAMES = 90 * FPS
 SENTENCE_GAP = 8  # frames between sentences inside a scene
@@ -68,24 +77,35 @@ SCENES = [
 ]
 
 
-async def synth(text, path):
-    await edge_tts.Communicate(text, voice=VOICE, rate=RATE).save(path)
+def peak_normalize(audio):
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    if peak <= 0:
+        return audio
+    return (audio * (0.89 / peak)).astype(np.float32)
 
 
-async def main():
+def main():
     os.makedirs(VO_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(TIMINGS_PATH), exist_ok=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"device: {device}  voice: {VOICE} @ {SPEED}")
+    pipe = KPipeline(lang_code="b", device=device)
+
     scenes = []
     n = 0
     total = 0
-    for si, (scene_id, sentences) in enumerate(SCENES):
+    for scene_id, sentences in SCENES:
         rows = []
         for sentence in sentences:
             n += 1
-            fname = f"vo/{n:02d}.mp3"
+            fname = f"vo/{n:02d}.wav"
             fpath = os.path.join(ROOT, "public", fname)
-            await synth(sentence, fpath)
-            secs = MP3(fpath).info.length
+            audio = np.concatenate(
+                [a for _, _, a in pipe(sentence, voice=VOICE, speed=SPEED)]
+            ).astype(np.float32)
+            audio = peak_normalize(audio)
+            sf.write(fpath, audio, SR)
+            secs = len(audio) / SR
             frames = max(1, math.ceil(secs * FPS))
             rows.append({"file": fname, "text": sentence, "frames": frames})
             print(f"[{n:02d}] {secs:5.2f}s  {sentence}")
@@ -116,4 +136,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

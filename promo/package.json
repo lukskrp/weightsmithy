@@ -1,0 +1,25 @@
+{
+  "name": "weightsmithy-promo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "remotion studio",
+    "compositions": "remotion compositions src/index.ts",
+    "still": "remotion still src/index.ts WeightSmithyPromo",
+    "render": "remotion render src/index.ts WeightSmithyPromo out/weightsmithy-promo.mp4",
+    "voiceover": "python scripts/generate-voiceover.py"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "remotion": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

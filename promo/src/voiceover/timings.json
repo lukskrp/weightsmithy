@@ -1,0 +1,160 @@
+{
+  "fps": 30,
+  "gapFrames": 8,
+  "totalFrames": 2736,
+  "scenes": [
+    {
+      "id": "hook",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/01.mp3",
+          "text": "Stop downloading the same model ten times.",
+          "frames": 96
+        },
+        {
+          "file": "vo/02.mp3",
+          "text": "Every fine-tune arrives as another giant file.",
+          "frames": 102
+        }
+      ]
+    },
+    {
+      "id": "problem",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/03.mp3",
+          "text": "Abliterated. Terse. Persona. Roleplay.",
+          "frames": 165
+        },
+        {
+          "file": "vo/04.mp3",
+          "text": "Each: hundreds of megabytes. Nearly identical weights.",
+          "frames": 139
+        },
+        {
+          "file": "vo/05.mp3",
+          "text": "Your disk fills up: the differences are tiny.",
+          "frames": 94
+        }
+      ]
+    },
+    {
+      "id": "idea",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/06.mp3",
+          "text": "WeightSmithy flips the model.",
+          "frames": 68
+        },
+        {
+          "file": "vo/07.mp3",
+          "text": "One frozen base. Every fine-tune as a small recipe: kilobytes, not gigabytes.",
+          "frames": 185
+        },
+        {
+          "file": "vo/08.mp3",
+          "text": "Sparse, direction, or LoRA: the smallest fit that works.",
+          "frames": 132
+        }
+      ]
+    },
+    {
+      "id": "how",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/09.mp3",
+          "text": "Download the base and the fine-tune.",
+          "frames": 78
+        },
+        {
+          "file": "vo/10.mp3",
+          "text": "Diff them tensor by tensor; fit each change low-rank or sparse.",
+          "frames": 132
+        },
+        {
+          "file": "vo/11.mp3",
+          "text": "Write the recipe, delete the fine-tune: keep base plus recipe. Forever.",
+          "frames": 167
+        }
+      ]
+    },
+    {
+      "id": "honest",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/12.mp3",
+          "text": "It is honest about limits.",
+          "frames": 65
+        },
+        {
+          "file": "vo/13.mp3",
+          "text": "LoRA-born fine-tunes extract exactly.",
+          "frames": 93
+        },
+        {
+          "file": "vo/14.mp3",
+          "text": "Heavy retrains fit within tolerance, or are refused. Loudly. Never faked.",
+          "frames": 193
+        }
+      ]
+    },
+    {
+      "id": "verify",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/15.mp3",
+          "text": "Recipes are verified against the exact base they came from.",
+          "frames": 112
+        },
+        {
+          "file": "vo/16.mp3",
+          "text": "Fidelity checks agreement and perplexity: evidence stored in the recipe.",
+          "frames": 125
+        }
+      ]
+    },
+    {
+      "id": "apply",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/17.mp3",
+          "text": "Apply in memory, quantized on a GPU, or expert by expert.",
+          "frames": 142
+        },
+        {
+          "file": "vo/18.mp3",
+          "text": "Drive it from a terminal, teach your agent with MCP, or use the wizard.",
+          "frames": 138
+        },
+        {
+          "file": "vo/19.mp3",
+          "text": "Windows, Linux, macOS.",
+          "frames": 82
+        }
+      ]
+    },
+    {
+      "id": "cta",
+      "tailFrames": 10,
+      "sentences": [
+        {
+          "file": "vo/20.mp3",
+          "text": "One base file. Infinite recipes.",
+          "frames": 111
+        },
+        {
+          "file": "vo/21.mp3",
+          "text": "WeightSmithy. Train elsewhere. Patch here.",
+          "frames": 133
+        }
+      ]
+    }
+  ]
+}
